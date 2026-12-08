@@ -175,6 +175,43 @@ def parse_trivy(path: Path) -> List[dict]:
     return out
 
 
+def parse_grype(path: Path) -> List[dict]:
+    """Findings from a Grype JSON report (scan-conda-grype.py output).
+
+    Only ``matches`` count; ``ignoredMatches`` were judged not applicable and
+    stay in the report with their reason.
+    """
+    if not path.exists():
+        return []
+    data = load_json(path)
+    if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
+        raise GovernanceError(f"Unexpected Grype report payload in {path}")
+    out: List[dict] = []
+    for match in data["matches"]:
+        artifact = match.get("artifact") if isinstance(match, dict) else None
+        vuln = match.get("vulnerability") if isinstance(match, dict) else None
+        if not isinstance(artifact, dict) or not isinstance(vuln, dict) or not artifact.get("name") or not vuln.get("id"):
+            raise GovernanceError(f"Grype match missing artifact or vulnerability in {path}")
+        fix = vuln.get("fix") or {}
+        fixed = ", ".join(fix.get("versions") or [])
+        vuln_id = vuln.get("id", "")
+        out.append(
+            {
+                "package_name": artifact.get("name", ""),
+                "package_version": artifact.get("version", ""),
+                "vulnerability_id": vuln_id,
+                "severity": severity_norm(vuln.get("severity")),
+                "scanner": "grype",
+                "title": (vuln.get("description") or "")[:300],
+                "reference_url": vuln.get("dataSource", ""),
+                "nvd_url": nvd_url(vuln_id),
+                "fixed_versions": fixed,
+                "fixed_available": "yes" if fix.get("state") == "fixed" and fixed else "no",
+            }
+        )
+    return out
+
+
 def _parse_safety_v3(data: dict, path: Path) -> List[dict]:
     """Extract vulnerabilities from Safety CLI v3 schema (schema_version 3.0)."""
     out: List[dict] = []
@@ -321,6 +358,7 @@ def generate_governance_artifacts(
     findings = dedupe_findings(
         parse_trivy(run_path / "trivy-sbom-report.json")
         + parse_safety(run_path / "safety-report.json")
+        + parse_grype(run_path / "grype-report.json")
     )
     for row in findings:
         row["platform"] = platform
@@ -506,6 +544,10 @@ def generate_governance_artifacts(
                 "path": str(run_path / "safety-report.json"),
                 "sha256": sha256_file(run_path / "safety-report.json") if (run_path / "safety-report.json").exists() else "N/A",
             },
+            "grype_report": {
+                "path": str(run_path / "grype-report.json"),
+                "sha256": sha256_file(run_path / "grype-report.json") if (run_path / "grype-report.json").exists() else "N/A",
+            },
         },
         "counts": {
             "approval_candidates": len(approval),
@@ -516,6 +558,7 @@ def generate_governance_artifacts(
             "findings_by_scanner": {
                 "trivy": len([f for f in findings if f.get("scanner") == "trivy"]),
                 "safety": len([f for f in findings if f.get("scanner") == "safety"]),
+                "grype": len([f for f in findings if f.get("scanner") == "grype"]),
             },
         },
         "policy": {
