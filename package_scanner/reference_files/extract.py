@@ -17,6 +17,8 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from .identify import finish_unix_compress, open_unix_compress
+
 CHUNK = 8 * 1024 * 1024
 
 
@@ -84,11 +86,30 @@ def _copy_limited(src, dest: Path, budget: Budget, packed_size: int, limits: Lim
             out.write(chunk)
 
 
-def extract_tar(archive: Path, target: Path, budget: Budget, limits: Limits) -> ExtractResult:
+def extract_tar(archive: Path, target: Path, budget: Budget, limits: Limits, unix_compress: bool = False) -> ExtractResult:
+    """Unpack a tar. A Unix-compressed (.Z) tar is streamed through gzip, so it is read in one forward pass."""
+    if unix_compress:
+        proc = open_unix_compress(archive)
+        if proc is None:
+            result = ExtractResult()
+            result.issues.append(ExtractIssue("ARCHIVE_UNSUPPORTED", archive.name, "gzip is needed to read .Z files and is not installed"))
+            return result
+        result = _extract_tar(archive, target, budget, limits, lambda: tarfile.open(fileobj=proc.stdout, mode="r|"))
+        complete = not any(i.code == "ARCHIVE_LIMIT" for i in result.issues)
+        if complete:
+            proc.stdout.read()   # drain any trailing padding so gzip's exit status is meaningful
+        error = finish_unix_compress(proc, complete)
+        if error:
+            result.issues.append(ExtractIssue("ARCHIVE_CORRUPT", archive.name, f"could not decompress: {error}"))
+        return result
+    return _extract_tar(archive, target, budget, limits, lambda: tarfile.open(archive, mode="r:*"))
+
+
+def _extract_tar(archive: Path, target: Path, budget: Budget, limits: Limits, opener) -> ExtractResult:
     result = ExtractResult()
     packed = archive.stat().st_size
     try:
-        with tarfile.open(archive, mode="r:*") as tar:
+        with opener() as tar:
             for index, member in enumerate(tar):
                 if index >= limits.max_members:
                     result.issues.append(ExtractIssue("ARCHIVE_LIMIT", member.name, f"more than {limits.max_members} members; rest not unpacked"))
@@ -162,8 +183,10 @@ def extract_zip(archive: Path, target: Path, budget: Budget, limits: Limits) -> 
 
 
 def decompress_single(archive: Path, kind: str, target: Path, budget: Budget, limits: Limits) -> ExtractResult:
-    """A lone .gz/.bz2/.xz that is not a tar: unpack it to one file."""
+    """A lone .gz/.bz2/.xz/.Z that is not a tar: unpack it to one file."""
     result = ExtractResult()
+    if kind == "compress":
+        return _decompress_unix(archive, target, budget, limits)
     opener = {"gzip": gzip.open, "bzip2": bz2.open, "xz": lzma.open}[kind]
     name = archive.name
     for suffix in (".gz", ".bgz", ".bz2", ".xz"):
@@ -183,6 +206,31 @@ def decompress_single(archive: Path, kind: str, target: Path, budget: Budget, li
         result.issues.append(ExtractIssue("ARCHIVE_CORRUPT", archive.name, f"could not decompress: {error}"))
         return result
     result.extracted.append(dest)
+    return result
+
+
+def _decompress_unix(archive: Path, target: Path, budget: Budget, limits: Limits) -> ExtractResult:
+    result = ExtractResult()
+    proc = open_unix_compress(archive)
+    if proc is None:
+        result.issues.append(ExtractIssue("ARCHIVE_UNSUPPORTED", archive.name, "gzip is needed to read .Z files and is not installed"))
+        return result
+    name = archive.name[:-2] if archive.name.lower().endswith(".z") else archive.name
+    dest = target / (name or "decompressed")
+    complete = True
+    try:
+        _copy_limited(proc.stdout, dest, budget, max(archive.stat().st_size, 1), limits)
+    except LimitExceeded as error:
+        complete = False
+        dest.unlink(missing_ok=True)
+        result.issues.append(ExtractIssue("ARCHIVE_LIMIT", archive.name, str(error)))
+    error = finish_unix_compress(proc, complete)
+    if error:
+        dest.unlink(missing_ok=True)
+        result.issues.append(ExtractIssue("ARCHIVE_CORRUPT", archive.name, f"could not decompress: {error}"))
+        return result
+    if complete:
+        result.extracted.append(dest)
     return result
 
 

@@ -128,6 +128,9 @@ def check_pdf(path: Path, result: CheckResult) -> None:
 # ---------------------------------------------------------------- CSV / TSV
 
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+# A cell of only signs ("+", "-", "--") is not evaluated by spreadsheets; genomic
+# tables use "+"/"-" for DNA strand and "-" for missing values.
+SIGN_ONLY = re.compile(r"^[+-]+$")
 NUMERIC = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
 
 
@@ -142,7 +145,7 @@ def check_tabular(path: Path, ft: FileType, result: CheckResult, opener=None) ->
         try:
             for row_number, row in enumerate(csv.reader(text, delimiter=delimiter), start=1):
                 for col_number, cell in enumerate(row, start=1):
-                    if cell and cell.startswith(FORMULA_PREFIXES) and not NUMERIC.match(cell.strip()):
+                    if cell and cell.startswith(FORMULA_PREFIXES) and not NUMERIC.match(cell.strip()) and not SIGN_ONLY.match(cell):
                         hits += 1
                         if len(first) < 5:
                             first.append(f"row {row_number} col {col_number}: {cell[:40]!r}")

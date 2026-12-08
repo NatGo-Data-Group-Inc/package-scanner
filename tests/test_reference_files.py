@@ -253,6 +253,100 @@ class PolicyAndCoverage(unittest.TestCase):
         self.assertEqual(Policy().action("SOMETHING_NEW"), "review")
 
 
+class SampleRunFixes(unittest.TestCase):
+    """Problems found scanning real biobank sources on 8 Dec 2026."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="refsample-"))
+        self.sub = self.tmp / "sub"
+        self.sub.mkdir()
+        self.malware = checks.MalwareScanner(binary=None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def scan(self):
+        out = self.tmp / "out"
+        summary = scan_submission(self.sub, out, malware=self.malware)
+        with open(out / "findings.csv") as f:
+            findings = list(csv.DictReader(f))
+        with open(out / "source-verification.csv") as f:
+            verification = {r["path"]: r for r in csv.DictReader(f)}
+        return summary, findings, verification
+
+    def test_web_page_saved_under_a_data_name_is_a_mismatch(self):
+        page = "<!doctype html>\n<html><head><title>Down for maintenance</title></head></html>\n"
+        (self.sub / "lineages.csv").write_text(page)
+        (self.sub / "VFDB_setA_nt.fas.gz").write_text(page)
+        (self.sub / "download.htm").write_text(page)
+        self.assertEqual(identify(self.sub / "lineages.csv").kind, "html")
+        _, findings, _ = self.scan()
+        codes = {(f["path"], f["code"]) for f in findings}
+        self.assertIn(("lineages.csv", "TYPE_MISMATCH"), codes)
+        self.assertIn(("VFDB_setA_nt.fas.gz", "TYPE_MISMATCH"), codes)
+        self.assertNotIn(("download.htm", "TYPE_MISMATCH"), codes)
+        self.assertIn(("download.htm", "TYPE_NOT_ALLOWED"), codes)   # web pages need a person to look
+
+    def test_strand_columns_are_not_formulas(self):
+        (self.sub / "catalog.tsv").write_text("gene\tstrand\tnote\nblaTEM\t+\t-\nmecA\t-\t--\n")
+        (self.sub / "real.tsv").write_text("gene\tvalue\nx\t-cmd|calc\n")
+        _, findings, _ = self.scan()
+        flagged = {f["path"] for f in findings if f["code"] == "CSV_FORMULA"}
+        self.assertEqual(flagged, {"real.tsv"})
+
+    def test_fsa_and_fas_are_fasta(self):
+        (self.sub / "plasmids.fsa").write_text(">p1\nACGT\n")
+        self.assertIsNone(extension_mismatch(self.sub / "plasmids.fsa", identify(self.sub / "plasmids.fsa")))
+
+    @unittest.skipUnless(shutil.which("compress") and shutil.which("gzip"), "needs compress and gzip")
+    def test_unix_compress_tar_is_unpacked_and_scanned(self):
+        tar_path = self.tmp / "taxdump.tar"
+        with tarfile.open(tar_path, "w") as tar:
+            for name, data in {"names.dmp": b"1\t|\troot\n", "payload": ELF}.items():
+                info = tarfile.TarInfo(name); info.size = len(data); tar.addfile(info, io.BytesIO(data))
+        subprocess.run(["compress", "-f", str(tar_path)], check=True)
+        shutil.move(str(tar_path) + ".Z", self.sub / "taxdump.tar.Z")
+        self.assertEqual(identify(self.sub / "taxdump.tar.Z").detail, "compress -> tar")
+        summary, findings, _ = self.scan()
+        codes = {(f["path"], f["code"]) for f in findings}
+        self.assertIn(("taxdump.tar.Z!/payload", "EXECUTABLE"), codes)
+        self.assertNotIn(("taxdump.tar.Z", "TYPE_NOT_ALLOWED"), codes)
+        self.assertNotIn("ARCHIVE_CORRUPT", summary["findings_by_code"])
+
+    @unittest.skipUnless(shutil.which("gzip"), "needs gzip")
+    def test_corrupt_unix_compress_is_reported(self):
+        (self.sub / "broken.tar.Z").write_bytes(b"\x1f\x9d\x90" + os.urandom(64))
+        summary, _, _ = self.scan()
+        self.assertTrue({"ARCHIVE_CORRUPT", "TYPE_NOT_ALLOWED"} & set(summary["findings_by_code"]), summary["findings_by_code"])
+
+    def test_published_checksums_are_verified(self):
+        import hashlib
+        good, bad = b"taxonomy data\n", b"tampered\n"
+        (self.sub / "taxdump.tar.gz").write_bytes(good)
+        (self.sub / "taxdump.tar.gz.md5").write_text(f"{hashlib.md5(good).hexdigest()}  taxdump.tar.gz\n")
+        genomes = self.sub / "GCA_000001"
+        genomes.mkdir()
+        (genomes / "GCA_000001_genomic.fna.gz").write_bytes(gzip.compress(b">c1\nACGT\n"))
+        (genomes / "GCA_000001_protein.faa.gz").write_bytes(bad)
+        (genomes / "md5checksums.txt").write_text(
+            f"{hashlib.md5((genomes / 'GCA_000001_genomic.fna.gz').read_bytes()).hexdigest()}  ./GCA_000001_genomic.fna.gz\n"
+            f"{hashlib.md5(good).hexdigest()}  ./GCA_000001_protein.faa.gz\n"
+            f"{'0' * 32}  ./GCA_000001_rna.fna.gz\n")
+        (self.sub / "AMR_CDS.fa").write_text(">a\nACGT\n")
+        (self.sub / "SHA256SUMS").write_text(f"MD5 (nothing.txt) = {'1' * 32}\n")
+        summary, findings, verification = self.scan()
+        self.assertEqual(verification["taxdump.tar.gz"]["status"], "MATCH")
+        self.assertEqual(verification["GCA_000001/GCA_000001_genomic.fna.gz"]["status"], "MATCH")
+        self.assertEqual(verification["GCA_000001/GCA_000001_protein.faa.gz"]["status"], "MISMATCH")
+        self.assertEqual(verification["AMR_CDS.fa"]["status"], "NO_PUBLISHED_CHECKSUM")
+        self.assertEqual(verification["taxdump.tar.gz.md5"]["status"], "CHECKSUM_FILE")
+        self.assertIn(("GCA_000001/GCA_000001_protein.faa.gz", "SOURCE_CHECKSUM_MISMATCH"),
+                      {(f["path"], f["code"]) for f in findings})
+        self.assertEqual(summary["verdict"], "FAIL")
+        self.assertEqual(summary["source_verification"]["listed_but_not_submitted"], 2)
+        self.assertEqual(summary["source_verification"]["by_status"]["MATCH"], 2)
+
+
 class CommandLine(unittest.TestCase):
     def test_exit_codes_and_output(self):
         tmp = Path(tempfile.mkdtemp(prefix="refcli-"))
@@ -264,7 +358,7 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(result.returncode, 3, result.stderr)   # REVIEW: no ClamAV on this PATH
             self.assertIn("verdict: REVIEW", result.stdout)
             self.assertIn("not installed", result.stdout)
-            for name in ("manifest.csv", "findings.csv", "coverage.csv", "summary.json"):
+            for name in ("manifest.csv", "findings.csv", "coverage.csv", "source-verification.csv", "summary.json"):
                 self.assertTrue((tmp / "out" / name).exists())
             missing = subprocess.run([sys.executable, str(ROOT / "scripts" / "scan-reference-files.py"), str(tmp / "nope"),
                                       "--out", str(tmp / "o")], capture_output=True, text=True)

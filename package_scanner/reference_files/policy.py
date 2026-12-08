@@ -22,6 +22,7 @@ DEFAULT_ACTIONS = {
     "OFFICE_MACROS": "block",
     "ARCHIVE_TRAVERSAL": "block",
     "ARCHIVE_LIMIT": "block",
+    "SOURCE_CHECKSUM_MISMATCH": "block",
     "SCRIPT": "review",
     "OFFICE_EXTERNAL_LINK": "review",
     "OFFICE_EMBEDDED_OBJECT": "review",
