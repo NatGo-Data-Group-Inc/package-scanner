@@ -111,9 +111,15 @@ that its `.sha256` is alongside it.
 
 ## What goes to Cyber
 
+**Cyber receives the evidence, never the tarball.** The installable
+environment (`env-artifacts/.../python-env-*.tar.gz`) is the deliverable, but
+it stays with the team that imports it into the MIP after approval. The
+approval is bound to it by its sha256: include the `.sha256` file and quote
+the checksum, filename, platform, timestamp and execution ID in the cover note.
+
 | Path | What it is |
 |---|---|
-| `env-artifacts/.../python-env-*.tar.gz` | **The installable environment. This is the deliverable.** |
+| `env-artifacts/.../python-env-*.tar.gz.sha256` | Checksum of the deliverable; ties the approval to an exact build |
 | `requirements/.../requirements.lock.txt` | Resolved inventory, the list being approved |
 | `requirements/.../environment.original.yml` | The file exactly as submitted |
 | `governance/.../remediation-required.csv` | Blocking findings |
@@ -122,7 +128,9 @@ that its `.sha256` is alongside it.
 | `env-artifacts/.../python-packages.cdx.json` | SBOM |
 | `model-results/.../` | Trivy and OSV. `safety-report.json` is an empty placeholder unless a Safety key was supplied, which no ECS run has done; do not describe the evidence as including a Safety scan |
 
-Not the file under `packages/offline/`.
+Also include a Grype report covering the conda packages (see `AGENTS.md`,
+"Scanners"). Never include the file under `packages/offline/`, which is the
+conda package cache, not the environment.
 
 ---
 

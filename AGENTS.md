@@ -305,6 +305,29 @@ scanner actually consumed and confirm it is yours. Signs it is not:
 
 ---
 
+## The approval process
+
+As agreed with Cyber (December 2026):
+
+1. **What Cyber receives:** the evidence (requirements, governance CSVs, SBOM,
+   scanner reports including Grype, traceability, any functional test log)
+   and a cover note. **Never the deliverable itself**; it is identified by its
+   sha256 and stays with the team that imports it.
+2. **What blocks approval: any Critical or High finding.** Medium and Low do
+   not. A High with no fixed release still blocks unless Cyber grants an
+   exception, so remediate (swap the library, prune it, or move to a fixed
+   version) before submitting where possible.
+3. **After Cyber approves,** a change request is filed in SDLCNext to add the
+   environment to the MIP and goes to the change board. Only then is it
+   imported.
+4. **Reference files** (data files bound for the MIP) use the evidence set
+   Cyber accepted: inventory with SHA-256 and content type, findings,
+   per-file coverage, a PASS / REVIEW / FAIL summary, and verification against
+   the source's published checksums for public data. See
+   `docs/reference-file-scanning.md`.
+
+---
+
 ## Known defects
 
 Verify before relying on any of these; they are as of commit `cd27b79`.
@@ -345,13 +368,14 @@ Verify before relying on any of these; they are as of commit `cd27b79`.
    validator reported nothing missing. **Fixed in code**: a missing,
    unparseable or dependency-less `environment.yml` now stops the run with
    exit 5. Live from task revision 41.
-8. **Native conda packages are not vulnerability-checked.** OSV has no conda
-   ecosystem (the preflight matches conda names against PyPI advisories) and
-   Trivy reports nothing for conda packages. Packages such as openssl, curl,
-   libxml2, krb5 and the compiler runtimes are inventoried but not checked: 435
-   of 1,093 packages in the first EFS environment scanned. A scan of a
-   conda-based environment is therefore Python-layer only; say so in any
-   report. Proposed fix: Grype with CPE matching against NVD.
+8. **Native conda packages are not vulnerability-checked by the pipeline.**
+   OSV has no conda ecosystem (the preflight matches conda names against PyPI
+   advisories) and Trivy reports nothing for conda packages. Packages such as
+   openssl, curl, libxml2, krb5 and the compiler runtimes are inventoried but
+   not checked: 435 of 1,093 packages in the first EFS environment scanned.
+   **Fix: Grype, approved by Cyber 8 Dec 2026, not yet in the pipeline.** Until
+   it is, run it alongside (see "Scanners") and say in any report that the
+   pipeline's own scan is Python-layer only.
 9. **The CPU-only filter removes GPU packages from conda scans.**
    `run-python-ecs-task.sh` strips `cuda*`/`cudnn*` entries from
    `environment.yml` when `PYTHON_CPU_ONLY=true` (the default), so packages
@@ -400,8 +424,30 @@ Manager: passing it as execution input stores it in plaintext in Step
 Functions history, and a key was once committed to this public repository and
 had to be revoked.
 
+**Grype covers the conda packages** (approved by Cyber 8 Dec 2026; not yet in
+the pipeline, so run it alongside). Plain Grype misses most conda packages in
+two ways, and both must be handled or the result looks cleaner than it is:
+
+1. **On an image, the conda reader is off by default.** Build the SBOM with
+   Syft and turn it on, then scan the SBOM:
+   `syft <image> --select-catalogers +conda-meta-cataloger -o syft-json=sbom.json`
+   then `grype sbom:sbom.json`. A directory scan of an environment prefix reads
+   `conda-meta` without the flag.
+2. **Grype guesses each package's NVD identifier as `name:name`**, which is
+   wrong for many conda packages (NVD files `libexpat` as
+   `libexpat_project:libexpat`, `libsqlite` as `sqlite:sqlite`, `libcurl` as
+   `haxx:libcurl`, `libglib` as `gnome:glib`, `pcre2` as `pcre:pcre2`). Those
+   packages are silently not matched. Rewrite each conda package's CPE to the
+   NVD vendor and product before scanning. On one set of 11 bioinformatics
+   images this turned "0 Critical" into 4 Critical (expat 2.5.0, glib 2.82.2).
+
+Known noise: CVE-2023-4039 matches the gcc runtime libraries (`libgcc`,
+`libgomp`, `libstdcxx`) through a date constraint; it is an ARM64 gcc
+stack-protector issue and does not apply to these packages on x86_64.
+
 **Not built yet:**
 
+- **Grype in the pipeline**, with the conda reader and the CPE mapping above.
 - **Periodic re-scanning.** Approved environments need re-checking roughly
   every 60 days, and nothing schedules that; the only scheduled rule is the
   webapp's idle controller. Keep each environment's pinned input at its own
@@ -436,11 +482,11 @@ that touches code.
 
 ## Rules for agents working here
 
-- Never commit to `main`. Branch, push, open a pull request.
-- `feature/conda-preflight-aws` is the current baseline and is ahead of `main`;
-  check by how much with
-  `git rev-list --count origin/main..origin/feature/conda-preflight-aws`.
-  Treat it as trunk until that is reconciled.
+- Never commit to `main` directly. Branch from `main`, push, open a pull
+  request against `main`.
+- `main` is the baseline. Until December 2026 `feature/conda-preflight-aws`
+  was the working trunk; it was fast-forwarded into `main` and is retired.
+  Older docs (`docs/lead-handoff-prompt.md`) still name it.
 - **This repository is public.** No credentials, no tokens, no personal
   information, no internal correspondence.
 - Never `git add .`. Add named files. Scratch output, downloaded evidence and
