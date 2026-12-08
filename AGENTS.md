@@ -34,7 +34,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Ephemeral bucket | `package-scanner-dev-scan-ephemeral-807497180525-us-east-1` |
 | Linux worker image | Rocky Linux 8, glibc 2.28, utility Python 3.11 |
 | Task family | `package-scanner-dev-python-linux-amd64` |
-| Task revision (10 Nov 2026) | 41, image tag `rhel8-py313-requested-summaryfix-16130da` |
+| Task revision (8 Dec 2026) | 43, image tag `rhel8-py313-requested-grype-74fe25f-b2` (revision 41 plus Grype) |
 | R ECS stack | `cyber-scanner-dev-r-ecs`, lock token `20260407-r-preflight` (differs from Python's) |
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
@@ -56,10 +56,30 @@ Every other baked-in file was checked unchanged against `16130da`. Verified
 with a materialize test scan (`python-scan-20261110T182111Z-f0d70886`):
 SUCCEEDED, 26 conda packages, nothing missing.
 
-Roll back one step by re-registering
-`<repo>:rhel8-py313-requested-pincheck-5b1c0f1` (revision 40), or to the
-22 October image with `<repo>:rhel8-py313-requested`, using
-`scripts/register-python-task-def.sh --image ...`.
+**Revision 43** is revision 41 plus one appended layer carrying Syft 1.57.2
+and Grype 0.122.1 (checksums as in the Dockerfile) in `/usr/local/bin`, and
+`scan-conda-grype.py`, `conda-cpe-map.json`, `run-python-ecs-task.sh` and
+`generate-governance-artifacts.py` from `74fe25f`. The two replaced scripts
+were checked to differ from revision 41's only by the Grype change. It was
+registered as a copy of revision 41's task definition with only the image
+changed. Verified with the same input as revision 41
+(`python-scan-20261208T200147Z-185f7594`): materialization fine, 26 conda
+packages, Grype 2 Critical / 18 High (outdated Python 3.11.13, expat, zlib,
+util-linux; Trivy reported 0), so the gate stopped it with exit 3 as
+intended. Grype downloads its vulnerability database at run time; the DB
+build date is recorded in `grype-coverage.json`.
+
+Revision 42 (deregistered) failed to pull: a layer tarred with macOS `tar`
+carries `com.apple.provenance` extended attributes, which the Linux host
+refuses (`CannotPullContainerError ... lsetxattr`). **Build appended layers
+with Python's `tarfile` (GNU format), not macOS `tar`.**
+
+Roll back by registering a copy of revision 41 (image
+`<repo>:rhel8-py313-requested-summaryfix-16130da`), or further with
+`<repo>:rhel8-py313-requested-pincheck-5b1c0f1` (revision 40). Copying the
+old task definition JSON and changing only the image is safer than
+`scripts/register-python-task-def.sh --image ...`, which rebuilds the
+definition from its own defaults.
 
 **The Python Linux image's toolchain is pinned** to the versions in that tested
 image, read from its layers: the base image by digest, 117 RPMs in
@@ -284,6 +304,7 @@ What the messages mean:
 | `requirements.lock.txt` not found | The solve succeeded. Artifact of a conda-only input in scan-only mode. |
 | `Materialization validation failed with exit 4` | Requested packages are missing from the built environment; `materialization-validation-error.txt` lists them. On task revisions up to 40 this was usually defect 2 instead, with artifacts present and valid. |
 | `materialization-summary-error: ...` (exit 5) | The summary could not read `environment.yml` or `conda-list.json`. The message names the file and the problem. |
+| Exit 6, `grype.log` shows an error | Syft or Grype itself failed (often the vulnerability database download). The other evidence is still uploaded; rerun. A Critical/High Grype finding is not exit 6: it fails the governance gate like any other finding. |
 
 The container logs a one-line summary and discards the solver's actual conflict
 output, so a failed solve cannot be diagnosed from the log alone.
@@ -373,9 +394,10 @@ Verify before relying on any of these; they are as of commit `cd27b79`.
    advisories) and Trivy reports nothing for conda packages. Packages such as
    openssl, curl, libxml2, krb5 and the compiler runtimes are inventoried but
    not checked: 435 of 1,093 packages in the first EFS environment scanned.
-   **Fix: Grype, approved by Cyber 8 Dec 2026, not yet in the pipeline.** Until
-   it is, run it alongside (see "Scanners") and say in any report that the
-   pipeline's own scan is Python-layer only.
+   **Fixed: Grype, approved by Cyber 8 Dec 2026, live from task revision 43**
+   (materialize runs only; scan-only runs have no environment to read).
+   Evidence scanned before revision 43 is Python-layer only; rescan it, or
+   run `scripts/scan-conda-grype.py` alongside, before sending it to Cyber.
 9. **The CPU-only filter removes GPU packages from conda scans.**
    `run-python-ecs-task.sh` strips `cuda*`/`cudnn*` entries from
    `environment.yml` when `PYTHON_CPU_ONLY=true` (the default), so packages
@@ -424,9 +446,15 @@ Manager: passing it as execution input stores it in plaintext in Step
 Functions history, and a key was once committed to this public repository and
 had to be revoked.
 
-**Grype covers the conda packages** (approved by Cyber 8 Dec 2026; not yet in
-the pipeline, so run it alongside). Plain Grype misses most conda packages in
-two ways, and both must be handled or the result looks cleaner than it is:
+**Grype covers the conda packages** (approved by Cyber 8 Dec 2026; in the
+pipeline from task revision 43). `scripts/scan-conda-grype.py` does all of the
+below, and runs the same way locally (`--env-prefix`, `--image` with
+`--only-pins`/`--path-prefix`, or `--sbom`). Each run writes
+`grype-report.json`, `grype-coverage.json` (packages remapped, packages left
+on a guessed CPE, DB build date) and `grype-sbom.syft.json`; Grype findings go
+through the same Critical/High gate as Trivy's, and a Grype tool failure exits
+6. Plain Grype misses most conda packages in two ways, and both must be
+handled or the result looks cleaner than it is:
 
 1. **On an image, the conda reader is off by default.** Build the SBOM with
    Syft and turn it on, then scan the SBOM:
@@ -438,7 +466,8 @@ two ways, and both must be handled or the result looks cleaner than it is:
    `libexpat_project:libexpat`, `libsqlite` as `sqlite:sqlite`, `libcurl` as
    `haxx:libcurl`, `libglib` as `gnome:glib`, `pcre2` as `pcre:pcre2`). Those
    packages are silently not matched. Rewrite each conda package's CPE to the
-   NVD vendor and product before scanning. On one set of 11 bioinformatics
+   NVD vendor and product before scanning (`scripts/conda-cpe-map.json`;
+   add an entry when coverage lists a native library on a guessed CPE). On one set of 11 bioinformatics
    images this turned "0 Critical" into 4 Critical (expat 2.5.0, glib 2.82.2).
 
 Known noise: CVE-2023-4039 matches the gcc runtime libraries (`libgcc`,
@@ -447,7 +476,6 @@ stack-protector issue and does not apply to these packages on x86_64.
 
 **Not built yet:**
 
-- **Grype in the pipeline**, with the conda reader and the CPE mapping above.
 - **Periodic re-scanning.** Approved environments need re-checking roughly
   every 60 days, and nothing schedules that; the only scheduled rule is the
   webapp's idle controller. Keep each environment's pinned input at its own
