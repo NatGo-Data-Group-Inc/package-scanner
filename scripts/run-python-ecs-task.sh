@@ -533,6 +533,22 @@ fi
 write_state "analysis"
 "${PYTHON_BIN}" -m cyclonedx_py requirements "${RUN_DIR}/requirements.lock.txt" -o "${RUN_DIR}/python-packages.cdx.json" || true
 trivy sbom --format json --output "${RUN_DIR}/trivy-sbom-report.json" "${RUN_DIR}/python-packages.cdx.json" || true
+# Grype covers the native conda packages that Trivy and OSV cannot match
+# (openssl, expat, sqlite ...). It needs the built environment, so it runs only
+# when one was materialized; a failure is reported, never silently skipped.
+GRYPE_EXIT=0
+if [[ "${MATERIALIZE_AFTER_SCAN}" == "true" && -d "${ENV_PREFIX}" ]]; then
+  "${PYTHON_BIN}" "${SCRIPT_ROOT}/scan-conda-grype.py" \
+    --env-prefix "${ENV_PREFIX}" \
+    --out "${RUN_DIR}/grype-report.json" \
+    --sbom-out "${RUN_DIR}/grype-sbom.syft.json" > "${RUN_DIR}/grype.log" 2>&1 || GRYPE_EXIT=$?
+  cat "${RUN_DIR}/grype.log"
+  if [[ "${GRYPE_EXIT}" -ne 0 ]]; then
+    echo "Grype scan failed with exit ${GRYPE_EXIT}; conda packages were not vulnerability-checked" >&2
+  fi
+else
+  echo "Grype not run: no materialized environment (scan-only input). Conda packages were not vulnerability-checked." > "${RUN_DIR}/grype.log"
+fi
 printf '[]\n' > "${RUN_DIR}/safety-report.json"
 if [[ -n "${SAFETY_API_KEY:-}" ]]; then
   safety --key "${SAFETY_API_KEY}" scan --file "${RUN_DIR}/requirements.lock.txt" --output json > "${RUN_DIR}/safety-report.json" || true
@@ -588,6 +604,10 @@ upload_if_exists "${RUN_DIR}/materialization-summary.json" "s3://${EVIDENCE_BUCK
 upload_if_exists "${RUN_DIR}/materialization-validation-error.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/traceability/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/materialization-validation-error.txt"
 upload_if_exists "${RUN_DIR}/trivy-sbom-report.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/model-results/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/trivy-sbom-report.json"
 upload_if_exists "${RUN_DIR}/safety-report.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/model-results/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/safety-report.json"
+upload_if_exists "${RUN_DIR}/grype-report.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/model-results/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/grype-report.json"
+upload_if_exists "${RUN_DIR}/grype-report.json.coverage.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/model-results/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/grype-coverage.json"
+upload_if_exists "${RUN_DIR}/grype.log" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/model-results/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/grype.log"
+upload_if_exists "${RUN_DIR}/grype-sbom.syft.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/env-artifacts/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/grype-sbom.syft.json"
 upload_if_exists "${RUN_DIR}/vulnerability-findings.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/vulnerability-findings.csv"
 upload_if_exists "${RUN_DIR}/remediation-required.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/remediation-required.csv"
 upload_if_exists "${RUN_DIR}/remediation-exceptions.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/remediation-exceptions.csv"
@@ -607,6 +627,10 @@ aws s3 cp "${RUN_DIR}/stage-state.json" "${CHECKPOINT_PREFIX}/latest/stage-state
 if [[ "${GOVERNANCE_EXIT}" -ne 0 ]]; then
   echo "Governance gate failed with exit ${GOVERNANCE_EXIT}" >&2
   exit "${GOVERNANCE_EXIT}"
+fi
+if [[ "${GRYPE_EXIT}" -ne 0 ]]; then
+  echo "Grype scan failed with exit ${GRYPE_EXIT}; the evidence lacks conda coverage" >&2
+  exit 6
 fi
 if [[ "${MATERIALIZATION_VALIDATION_EXIT}" -ne 0 ]]; then
   echo "Materialization validation failed with exit ${MATERIALIZATION_VALIDATION_EXIT}" >&2
