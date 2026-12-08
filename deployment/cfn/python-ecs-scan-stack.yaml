@@ -742,6 +742,7 @@ Resources:
                 "input_object_key.$": "$.input_object_key",
                 "input_type.$": "$.input_type",
                 "materialize_after_scan.$": "$.materialize_after_scan",
+                "scan_only.$": "$.scan_only",
                 "evidence_bucket.$": "$.evidence_bucket",
                 "evidence_prefix.$": "$.evidence_prefix",
                 "ephemeral_bucket.$": "$.ephemeral_bucket",
@@ -781,7 +782,7 @@ Resources:
                     "Resource": "arn:aws:states:::ecs:runTask.sync",
                     "Retry": [
                       {
-                        "ErrorEquals": ["ECS.AmazonECSException", "ECS.ClientException", "States.TaskFailed"],
+                        "ErrorEquals": ["ECS.AmazonECSException", "ECS.ClientException"],
                         "IntervalSeconds": 30,
                         "BackoffRate": 2.0,
                         "MaxAttempts": 6
@@ -799,6 +800,7 @@ Resources:
                               { "Name": "INPUT_OBJECT_KEY", "Value.$": "$.input_object_key" },
                               { "Name": "INPUT_TYPE", "Value.$": "$.input_type" },
                               { "Name": "MATERIALIZE_AFTER_SCAN", "Value.$": "$.materialize_after_scan" },
+                              { "Name": "SCAN_ONLY", "Value.$": "$.scan_only" },
                               { "Name": "EVIDENCE_BUCKET", "Value.$": "$.evidence_bucket" },
                               { "Name": "EVIDENCE_PREFIX", "Value.$": "$.evidence_prefix" },
                               { "Name": "EPHEMERAL_BUCKET", "Value.$": "$.ephemeral_bucket" },
@@ -843,7 +845,7 @@ Resources:
                     "Resource": "arn:aws:states:::ecs:runTask.sync",
                     "Retry": [
                       {
-                        "ErrorEquals": ["ECS.AmazonECSException", "ECS.ClientException", "States.TaskFailed"],
+                        "ErrorEquals": ["ECS.AmazonECSException", "ECS.ClientException"],
                         "IntervalSeconds": 30,
                         "BackoffRate": 2.0,
                         "MaxAttempts": 6
@@ -861,6 +863,7 @@ Resources:
                               { "Name": "INPUT_OBJECT_KEY", "Value.$": "$.input_object_key" },
                               { "Name": "INPUT_TYPE", "Value.$": "$.input_type" },
                               { "Name": "MATERIALIZE_AFTER_SCAN", "Value.$": "$.materialize_after_scan" },
+                              { "Name": "SCAN_ONLY", "Value.$": "$.scan_only" },
                               { "Name": "EVIDENCE_BUCKET", "Value.$": "$.evidence_bucket" },
                               { "Name": "EVIDENCE_PREFIX", "Value.$": "$.evidence_prefix" },
                               { "Name": "EPHEMERAL_BUCKET", "Value.$": "$.ephemeral_bucket" },
@@ -905,7 +908,7 @@ Resources:
                     "Resource": "arn:aws:states:::ecs:runTask.sync",
                     "Retry": [
                       {
-                        "ErrorEquals": ["ECS.AmazonECSException", "ECS.ClientException", "States.TaskFailed"],
+                        "ErrorEquals": ["ECS.AmazonECSException", "ECS.ClientException"],
                         "IntervalSeconds": 30,
                         "BackoffRate": 2.0,
                         "MaxAttempts": 6
@@ -923,6 +926,7 @@ Resources:
                               { "Name": "INPUT_OBJECT_KEY", "Value.$": "$.input_object_key" },
                               { "Name": "INPUT_TYPE", "Value.$": "$.input_type" },
                               { "Name": "MATERIALIZE_AFTER_SCAN", "Value.$": "$.materialize_after_scan" },
+                              { "Name": "SCAN_ONLY", "Value.$": "$.scan_only" },
                               { "Name": "EVIDENCE_BUCKET", "Value.$": "$.evidence_bucket" },
                               { "Name": "EVIDENCE_PREFIX", "Value.$": "$.evidence_prefix" },
                               { "Name": "EPHEMERAL_BUCKET", "Value.$": "$.ephemeral_bucket" },

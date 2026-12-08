@@ -21,7 +21,41 @@
 {% for platform in record.platforms %}
   <h2>{{ platform.platform }}</h2>
   <p>Status: <span class="{{ 'ok' if platform.status == 'SUCCEEDED' else 'bad' }}">{{ platform.status }}</span></p>
+  {% if ecosystem == 'python' %}
+  {% set input_type = platform.run_metadata.input_type|default('') %}
+  <p>Input mode:
+    {% if input_type == 'requested-packages' %}<strong>Requested packages — resolved and temporarily materialized before scanning</strong>
+    {% elif input_type == 'requirements-lock' %}<strong>Locked requirements — supplied package versions</strong>
+    {% else %}<strong>{{ input_type or 'environment blueprint' }}</strong>{% endif %}
+  </p>
+  {% endif %}
   <p>Validated: {{ platform.validated }}</p>
+  {% if ecosystem == 'python' and record.preflight_only and platform.status == 'SUCCEEDED' and platform.validated %}
+  <div class="card">
+    <h3>Cyber approval required</h3>
+    <p class="muted">Approval is recorded before a separate materialization run creates transferable environment bundles.</p>
+    <form method="post" action="/runs/python/{{ record.execution_id }}/{{ platform.platform }}/approve-preflight">
+      <label>Cyber approver name <input type="text" name="approved_by" required></label>
+      <button type="submit">Approve and Start Materialization</button>
+    </form>
+  </div>
+  {% endif %}
+  {% if ecosystem == 'python' and platform.preflight %}
+  <div class="card">
+    <h3>Conda Preflight</h3>
+    <p class="muted">The plan gate runs before environment materialization; the installed gate verifies the realized Conda prefix afterward.</p>
+    {% for label, check, key in [('Plan preflight', platform.preflight.plan, platform.paths.preflight_plan_summary_key), ('Installed preflight', platform.preflight.installed, platform.paths.preflight_installed_summary_key)] %}
+    {% if check %}
+    <p><strong>{{ label }}:</strong> <span class="{{ 'ok' if check.gate_status == 'PASS' else 'bad' }}">{{ check.gate_status }}</span>
+      {% if check.package_count is not none %}<span class="muted">{{ check.package_count }} resolved packages</span>{% endif %}
+      {% if check.blocking_findings %}<span class="bad">{{ check.blocking_findings }} blocking findings</span>{% endif %}
+      <a href="/download?bucket={{ record.evidence_bucket }}&key={{ key|urlencode }}">summary</a>
+    </p>
+    <p class="muted">{{ check.findings_display }}{% if label == 'Installed preflight' and check.inventory_matches is not none %}; inventory {{ 'matches' if check.inventory_matches else 'does not match' }} dry plan{% endif %}</p>
+    {% endif %}
+    {% endfor %}
+  </div>
+  {% endif %}
   <p><a href="/download-bundle/{{ ecosystem }}/{{ record.execution_id }}/{{ platform.platform }}">download review bundle</a></p>
   {% if ecosystem == 'r' and platform.status == 'SUCCEEDED' %}
   <p><a href="/download-posit-handoff-bundle/{{ record.execution_id }}/{{ platform.platform }}">download Posit handoff bundle</a></p>
@@ -43,7 +77,11 @@
   {% endif %}
   {% endif %}
   {% if ecosystem == 'python' and platform.status == 'SUCCEEDED' %}
-  {% if platform.supports_artifact_build %}
+  {% if platform.resolved_versions_allowed %}
+  <p><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.resolved_environment_key|urlencode }}&name={{ ('resolved-' ~ record.input_label ~ '-' ~ platform.platform ~ '.environment.yml')|urlencode }}">download approved resolved environment.yml</a></p>
+  <p class="muted">This resolved YAML was explicitly authorized by <code>allow_resolved_versions: true</code> in the input blueprint.</p>
+  {% endif %}
+  {% if platform.supports_artifact_build and record.approved %}
   <form method="post" action="/runs/python/{{ record.execution_id }}/{{ platform.platform }}/build-artifacts">
     <button type="submit">Build Python environment artifacts from scanned requirements</button>
   </form>
@@ -66,19 +104,29 @@
     <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.materialization_summary_key|urlencode }}">materialization summary</a></li>
     <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.governance_summary_key|urlencode }}">governance summary</a></li>
     <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.run_metadata_key|urlencode }}">run metadata</a></li>
+    {% if platform.paths.preflight_plan_summary_key %}
+    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.preflight_plan_summary_key|urlencode }}">preflight plan summary</a></li>
+    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.preflight_installed_summary_key|urlencode }}">preflight installed summary</a></li>
+    {% endif %}
   </ul>
   <p>Findings and Reports:</p>
   <ul>
-    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.vulnerability_findings_key|urlencode }}">vulnerability findings</a></li>
-    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_required_key|urlencode }}">remediation required</a></li>
-    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_exceptions_key|urlencode }}">remediation exceptions</a></li>
-    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_spreadsheet_key|urlencode }}">remediation spreadsheet</a></li>
+    <li><a href="/view-csv?bucket={{ record.evidence_bucket }}&key={{ platform.paths.vulnerability_findings_key|urlencode }}&name=vulnerability-findings.csv" target="_blank" rel="noopener">view</a> / <a download="vulnerability-findings.csv" href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.vulnerability_findings_key|urlencode }}&name=vulnerability-findings.csv">download vulnerability findings CSV</a></li>
+    <li><a href="/view-csv?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_required_key|urlencode }}&name=remediation-required.csv" target="_blank" rel="noopener">view</a> / <a download="remediation-required.csv" href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_required_key|urlencode }}&name=remediation-required.csv">download remediation-required CSV</a></li>
+    <li><a href="/view-csv?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_exceptions_key|urlencode }}&name=remediation-exceptions.csv" target="_blank" rel="noopener">view</a> / <a download="remediation-exceptions.csv" href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_exceptions_key|urlencode }}&name=remediation-exceptions.csv">download remediation-exceptions CSV</a></li>
+    <li><a href="/view-csv?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_spreadsheet_key|urlencode }}&name=remediation-spreadsheet.csv" target="_blank" rel="noopener">view</a> / <a download="remediation-spreadsheet.csv" href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.remediation_spreadsheet_key|urlencode }}&name=remediation-spreadsheet.csv">download remediation spreadsheet CSV</a></li>
     <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.trivy_report_key|urlencode }}">trivy report</a></li>
     {% if platform.paths.safety_report_key %}
     <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.safety_report_key|urlencode }}">safety report</a></li>
     {% endif %}
     {% if platform.paths.osv_report_key %}
     <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.osv_report_key|urlencode }}">osv report</a></li>
+    {% endif %}
+    {% if platform.paths.preflight_plan_osv_report_key %}
+    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.preflight_plan_osv_report_key|urlencode }}">preflight OSV report</a></li>
+    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.preflight_installed_osv_report_key|urlencode }}">preflight installed OSV report</a></li>
+    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.preflight_plan_trivy_report_key|urlencode }}">preflight plan Trivy report</a></li>
+    <li><a href="/download?bucket={{ record.evidence_bucket }}&key={{ platform.paths.preflight_installed_trivy_report_key|urlencode }}">preflight installed Trivy report</a></li>
     {% endif %}
   </ul>
   <p>Offline Prefix: <code>{{ platform.paths.offline_bundle_prefix }}</code></p>

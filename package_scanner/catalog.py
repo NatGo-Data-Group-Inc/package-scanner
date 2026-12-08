@@ -83,6 +83,7 @@ def build_catalog_record(
                     "materialization_summary_key": f"{paths['traceability_prefix']}materialization-summary.json",
                     "governance_summary_key": f"{paths['traceability_prefix']}governance-summary.json",
                     "run_metadata_key": f"{paths['traceability_prefix']}run-metadata.json",
+                    "resolved_environment_key": f"{paths['requirements_prefix']}resolved-environment.yml" if ecosystem == "python" else None,
                     "preflight_native_deps_key": f"{paths['traceability_prefix']}preflight-native-deps.json" if ecosystem == "r" else None,
                     "vulnerability_findings_key": f"{paths['governance_prefix']}vulnerability-findings.csv",
                     "remediation_required_key": f"{paths['governance_prefix']}remediation-required.csv",

@@ -229,11 +229,15 @@ Resources:
                 Action:
                   - ecs:CreateService
                   - ecs:DeleteService
+                  - ecs:DescribeClusters
                   - ecs:DescribeServices
                   - ecs:UpdateService
                   - ecs:TagResource
                   - ecs:UntagResource
                 Resource: '*'
+              - Effect: Allow
+                Action: ecs:DescribeClusters
+                Resource: !Sub 'arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${EnvironmentName}-webapp'
               - Effect: Allow
                 Action:
                   - elasticloadbalancing:CreateListener

@@ -389,7 +389,10 @@ ensure_bootstrap_packages <- function(packages, include_in_generated_lock = FALS
     paste(missing, collapse = ", ")
   ))
   remove_stale_install_locks()
-  install.packages(missing, lib = library_dir, dependencies = TRUE, Ncpus = 1)
+  # Required dependencies only (Depends/Imports/LinkingTo). TRUE would also pull
+  # every Suggests tree (e.g. BiocManager -> testthat, rmarkdown, knitr, remotes)
+  # into the delivered library: 36 unrequested packages in a 17-package test.
+  install.packages(missing, lib = library_dir, dependencies = NA, Ncpus = 1)
 
   if (include_in_generated_lock) {
     snapshot_requested_environment()
@@ -552,6 +555,55 @@ repo_requested_packages <- Filter(
   x = requested_packages
 )
 missing_from_repo <- setdiff(repo_requested_packages, union(installed_now, available_repo_packages))
+
+# A locked version that is no longer in the current index (withdrawn from CRAN,
+# or held back because newer releases need a newer R) can still be restored
+# from the repository's CRAN archive; renv::restore looks there itself. Accept
+# such a package only when that exact version's archive tarball exists, and
+# record it so reviewers can see which packages came from the archive.
+cran_archive_url <- function(pkg, version) {
+  if (is.null(version) || !nzchar(version)) {
+    return(NA_character_)
+  }
+  # renv::lockfile_read returns repositories as a named list of URLs
+  # (list(CRAN = "https://...")); the raw JSON form is a list of
+  # {Name, URL} objects. Accept either.
+  lock_repos <- if (identical(input_mode, "lockfile")) {
+    unlist(lapply(lock$R$Repositories %||% list(), function(repo) {
+      if (is.list(repo)) as.character(repo$URL %||% character()) else as.character(repo)
+    }), use.names = FALSE)
+  } else {
+    character()
+  }
+  repos <- unique(sub("/+$", "", c(lock_repos, unname(getOption("repos")))))
+  for (repo in repos[nzchar(repos)]) {
+    url <- sprintf("%s/src/contrib/Archive/%s/%s_%s.tar.gz", repo, pkg, pkg, version)
+    status <- tryCatch(
+      attr(curlGetHeaders(url, redirect = TRUE), "status"),
+      error = function(e) NA_integer_
+    )
+    if (isTRUE(status == 200L)) {
+      return(url)
+    }
+  }
+  NA_character_
+}
+if (length(missing_from_repo)) {
+  archive_urls <- vapply(
+    missing_from_repo,
+    function(pkg) cran_archive_url(pkg, lock_entries[[pkg]]$Version),
+    character(1)
+  )
+  from_archive <- missing_from_repo[!is.na(archive_urls)]
+  if (length(from_archive)) {
+    writeLines(
+      sprintf("%s %s %s", from_archive, vapply(from_archive, function(pkg) lock_entries[[pkg]]$Version, character(1)), archive_urls[from_archive]),
+      file.path(output_dir, "restored-from-cran-archive.txt")
+    )
+    message(sprintf("Restoring from the CRAN archive: %s", paste(from_archive, collapse = ", ")))
+  }
+  missing_from_repo <- setdiff(missing_from_repo, from_archive)
+}
 if (length(missing_from_repo)) {
   write_root_cause(
     sprintf("Requested packages unavailable before restore: %s", paste(missing_from_repo, collapse = ", ")),
@@ -672,6 +724,62 @@ if (!is.null(restore_error)) {
 }
 
 force_realized_library_packages(c("BiocManager"))
+
+# The build image installs tooling (renv, ggplot2, their dependencies) into R's
+# own library, and renv treats that library as available. A requested package
+# whose version the image already has is therefore not put into the realized
+# library, and the delivered bundle is missing it: it then fails on any host
+# whose R library lacks it (e.g. cli, lifecycle, R6, vctrs for dplyr). Copy such
+# packages in (same version, same R, same platform), install any other gaps at
+# the locked version, and refuse to deliver an incomplete library.
+realize_requested_into_library <- function(packages) {
+  base_pkgs <- rownames(installed.packages(lib.loc = .Library, priority = "base", noCache = TRUE))
+  in_library <- function() rownames(installed.packages(lib.loc = library_dir, noCache = TRUE))
+  missing <- setdiff(setdiff(packages, base_pkgs), in_library())
+  if (!length(missing)) {
+    return(invisible(character()))
+  }
+  system_pkgs <- installed.packages(lib.loc = system_lib, noCache = TRUE)
+  copied <- character()
+  for (pkg in missing) {
+    wanted <- tryCatch(lock_entries[[pkg]]$Version, error = function(e) NULL)
+    have <- if (pkg %in% rownames(system_pkgs)) unname(system_pkgs[pkg, "Version"]) else NA_character_
+    if (!is.na(have) && (is.null(wanted) || identical(as.character(have), as.character(wanted)))) {
+      if (isTRUE(file.copy(file.path(system_lib, pkg), library_dir, recursive = TRUE, copy.date = TRUE))) {
+        copied <- c(copied, pkg)
+      }
+    }
+  }
+  still <- setdiff(missing, in_library())
+  for (pkg in still) {
+    wanted <- tryCatch(lock_entries[[pkg]]$Version, error = function(e) NULL)
+    spec <- if (is.null(wanted)) pkg else sprintf("%s@%s", pkg, wanted)
+    message(sprintf("Installing %s into the realized library (missing after restore).", spec))
+    tryCatch(
+      renv::install(spec, library = library_dir, prompt = FALSE, dependencies = FALSE),
+      error = function(e) message(sprintf("Could not install %s: %s", spec, conditionMessage(e)))
+    )
+  }
+  writeLines(copied, file.path(output_dir, "realized-from-build-image.txt"))
+  if (length(copied)) {
+    message(sprintf(
+      "Copied %d package(s) from the build image's library into the realized library: %s",
+      length(copied), paste(copied, collapse = ", ")
+    ))
+  }
+  incomplete <- setdiff(setdiff(packages, base_pkgs), in_library())
+  if (length(incomplete)) {
+    write_root_cause(
+      sprintf("Realized library is incomplete: %d requested package(s) missing.", length(incomplete)),
+      c(paste("Missing:", paste(incomplete, collapse = ", ")),
+        "A delivered library must contain every requested package; see restore.log.")
+    )
+    stop(sprintf("realized library is missing requested packages: %s", paste(incomplete, collapse = ", ")))
+  }
+  invisible(copied)
+}
+
+realize_requested_into_library(requested_packages)
 
 project_library <- normalizePath(library_dir, winslash = "/", mustWork = FALSE)
 installed <- as.data.frame(

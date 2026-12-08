@@ -33,6 +33,7 @@ from package_scanner.catalog_awscli import (
     stepfunctions_describe_execution,
     stepfunctions_list_executions,
 )
+from package_scanner.webapp_status import dashboard_attention_kind
 
 
 def architecture_label(platform: str) -> str:
@@ -315,8 +316,10 @@ def parse_state_machine_arns(configured: str | None, legacy: str | None, default
 
 ACTIVE_RUN_STAGE_ORDER = {
     "r": ["preflight", "restore", "restored", "analysis", "governance", "publish", "completed"],
-    "python": ["materialize", "restored", "analysis", "governance", "publish", "completed"],
+    "python": ["package-validation", "awaiting-approval", "materialize", "restored", "analysis", "governance", "publish", "completed"],
 }
+
+
 
 
 def stage_display_name(stage: str | None) -> str:
@@ -1221,7 +1224,8 @@ def create_app() -> Flask:
             if run_metadata_key:
                 run_metadata = s3_get_json_optional(record["evidence_bucket"], run_metadata_key) or {}
             platform["run_metadata"] = run_metadata
-            platform["requirements_only_scan"] = ecosystem == "python" and str(run_metadata.get("input_type") or "").strip() == "requirements-lock"
+            platform["requirements_only_scan"] = ecosystem == "python" and str(run_metadata.get("input_type") or "").strip() in {"requirements-lock", "requested-packages"}
+            platform["resolved_versions_allowed"] = ecosystem == "python" and str(run_metadata.get("allow_resolved_versions") or "").strip().lower() == "true"
             if platform["requirements_only_scan"]:
                 platform["artifacts_requested"] = str(run_metadata.get("materialize_after_scan") or "").strip().lower() == "true"
             else:
@@ -1229,6 +1233,7 @@ def create_app() -> Flask:
             platform["supports_artifact_build"] = bool(
                 ecosystem == "python"
                 and platform["requirements_only_scan"]
+                and str(run_metadata.get("input_type") or "").strip() == "requirements-lock"
                 and not platform["artifacts_requested"]
                 and str(platform.get("status") or "").upper() == "SUCCEEDED"
             )
@@ -1250,6 +1255,74 @@ def create_app() -> Flask:
             except Exception:
                 platform["unknown_findings_count"] = None
         return record
+
+    def dashboard_queues(active: list[dict]) -> tuple[list[dict], list[dict]]:
+        """Build concise approval and materialization work queues for the home page."""
+
+        approval: list[dict] = []
+        materialization: list[dict] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        def add(queue: list[dict], ecosystem: str, row: dict, label: str, detail: str) -> None:
+            execution_id = str(row.get("execution_id") or "").strip()
+            if not execution_id:
+                return
+            key = (label, ecosystem, execution_id)
+            if key in seen:
+                return
+            seen.add(key)
+            platforms = [str(item.get("platform") or "") for item in row.get("platforms", []) if item.get("platform")]
+            queue.append(
+                {
+                    "ecosystem": ecosystem,
+                    "execution_id": execution_id,
+                    "input_label": row.get("input_label") or "unknown input",
+                    "platforms": platforms,
+                    "status": row.get("status") or "UNKNOWN",
+                    "phase": row.get("current_phase_display") or stage_display_name(row.get("current_phase")),
+                    "detail": detail,
+                    "href": f"/runs/{ecosystem}/{execution_id}",
+                }
+            )
+
+        for row in active:
+            ecosystem = str(row.get("ecosystem") or "")
+            kind = dashboard_attention_kind(row)
+            if kind == "approval":
+                add(approval, ecosystem, row, kind, "Package validation completed; package approval is required before materialization.")
+            elif kind == "materialization":
+                add(materialization, ecosystem, row, kind, "Approved package set is waiting for environment build/materialization.")
+
+        # Catalog records are the durable queue for completed scans. Keep the
+        # scan bounded so the home page does not walk historical evidence.
+        for ecosystem in ("python", "r"):
+            for key in get_listing_keys(ecosystem)[:50]:
+                try:
+                    row = attach_input_context(ecosystem, load_record_by_key(key))
+                except Exception:
+                    continue
+                execution_id = str(row.get("execution_id") or "").strip()
+                if any(item.get("execution_id") == execution_id and item.get("ecosystem") == ecosystem for item in active):
+                    continue
+                if dashboard_attention_kind(row) == "approval":
+                    add(approval, ecosystem, row, "approval", "Package set is awaiting operator/Cyber approval before use.")
+                    continue
+                if not row.get("approved") or ecosystem != "python":
+                    continue
+                for platform in row.get("platforms", []):
+                    paths = platform.get("paths") or {}
+                    metadata = s3_get_json_optional(row.get("evidence_bucket", ""), paths.get("run_metadata_key", "")) or {}
+                    requirements_only = str(metadata.get("input_type") or "").strip() in {"requirements-lock", "requested-packages"}
+                    artifacts_requested = str(metadata.get("materialize_after_scan") or "").strip().lower() == "true"
+                    if requirements_only and str(metadata.get("input_type") or "").strip() == "requirements-lock" and not artifacts_requested and str(platform.get("status") or "").upper() == "SUCCEEDED":
+                        materialization_row = dict(row)
+                        materialization_row["platforms"] = [platform]
+                        materialization_row["awaiting_materialization"] = True
+                        add(materialization, ecosystem, materialization_row, "materialization", "Approved scan is waiting for the relocatable environment build.")
+
+        approval.sort(key=lambda item: (item["ecosystem"], item["execution_id"]), reverse=True)
+        materialization.sort(key=lambda item: (item["ecosystem"], item["execution_id"]), reverse=True)
+        return approval, materialization
 
     def unknown_findings_for_platform(record: dict, platform: dict, ecosystem: str) -> list[dict]:
         findings_rows = s3_get_rows(record["evidence_bucket"], platform["paths"]["vulnerability_findings_key"])
@@ -1670,6 +1743,31 @@ def create_app() -> Flask:
         except Exception:
             return None
 
+    def latest_existing_successful_run(ecosystem: str) -> dict | None:
+        """Return a valid latest-successful record, repairing stale pointers in memory."""
+
+        pointer = load_pointer(ecosystem, "latest-successful")
+        if pointer:
+            execution_id = str(pointer.get("execution_id") or "").strip()
+            if execution_id:
+                try:
+                    record = load_record(ecosystem, execution_id)
+                except Exception:
+                    record = None
+                if record and str(record.get("status") or "").upper() == "SUCCEEDED":
+                    return record
+
+        # A pointer can outlive its catalog object after cleanup or migration.
+        # The catalog listing is the source of truth for the fallback link.
+        for key in get_listing_keys(ecosystem):
+            try:
+                record = load_record_by_key(key)
+            except Exception:
+                continue
+            if str(record.get("status") or "").upper() == "SUCCEEDED":
+                return record
+        return None
+
     def describe_stack(stack_name: str) -> dict:
         data = aws_json(
             ["cloudformation", "describe-stacks", "--stack-name", stack_name],
@@ -1741,6 +1839,23 @@ def create_app() -> Flask:
                         "source": "local",
                     },
                 )
+            for path in sorted(candidates_dir.glob("*.requested.txt")):
+                name = path.name[: -len(".requested.txt")]
+                register_candidate(
+                    rows,
+                    {
+                        "name": name,
+                        "filename": path.name,
+                        "size": path.stat().st_size,
+                        "ecosystem": "python",
+                        "input_kind": "requested-packages",
+                        "scan_action": "requested-package-scan",
+                        "start_path": f"/candidates/python/{name}/start-requested",
+                        "start_button_label": "Resolve + Scan Package List",
+                        "description": "Resolve this unversioned package list, temporarily materialize it, and scan the resolved inventory.",
+                        "source": "local",
+                    },
+                )
 
         if include_remote:
             try:
@@ -1798,6 +1913,25 @@ def create_app() -> Flask:
                                         "s3_key": key,
                                     },
                                 )
+                            elif key.endswith("/requested-packages.txt"):
+                                name = key[len(prefix):].split("/", 1)[0]
+                                register_candidate(
+                                    rows,
+                                    {
+                                        "name": name,
+                                        "filename": key.rsplit("/", 1)[-1],
+                                        "size": None,
+                                        "ecosystem": "python",
+                                        "input_kind": "requested-packages",
+                                        "scan_action": "requested-package-scan",
+                                        "start_path": f"/candidates/python/{name}/start-requested",
+                                        "start_button_label": "Resolve + Scan Package List",
+                                        "description": "Resolve this unversioned package list, temporarily materialize it, and scan the resolved inventory.",
+                                        "source": "s3",
+                                        "s3_bucket": input_bucket,
+                                        "s3_key": key,
+                                    },
+                                )
                         if not page["is_truncated"]:
                             break
                         token = page["next_continuation_token"]
@@ -1818,12 +1952,15 @@ def create_app() -> Flask:
                     "ecosystem": "python",
                     "environment": None,
                     "requirements": None,
+                    "requested": None,
                 },
             )
             if artifact["input_kind"] == "environment-yaml":
                 group["environment"] = artifact
             elif artifact["input_kind"] == "requirements-lock":
                 group["requirements"] = artifact
+            elif artifact["input_kind"] == "requested-packages":
+                group["requested"] = artifact
         return sorted(groups.values(), key=lambda row: row["name"])
 
     def resolve_python_candidate_source(candidate_name: str, input_kind: str, preferred_source: str | None = None) -> dict | None:
@@ -1835,6 +1972,10 @@ def create_app() -> Flask:
             local_path = repo_root() / "candidates" / f"{safe_name}.requirements.txt"
             if local_path.exists():
                 local_candidate = {"source": "local", "path": local_path, "input_object_key": f"inputs/python/candidates/{safe_name}/requirements.lock.requirements.txt"}
+        elif input_kind == "requested-packages":
+            local_path = repo_root() / "candidates" / f"{safe_name}.requested.txt"
+            if local_path.exists():
+                local_candidate = {"source": "local", "path": local_path, "input_object_key": f"inputs/python/candidates/{safe_name}/requested-packages.txt"}
         else:
             local_path = repo_root() / "candidates" / f"{safe_name}.yml"
             if not local_path.exists():
@@ -1872,7 +2013,12 @@ def create_app() -> Flask:
             candidate_name = remainder.split("/", 1)[0]
             if not candidate_name:
                 continue
-            input_kind = "requirements-lock" if input_key.endswith(".requirements.txt") else "environment-yaml"
+            if input_key.endswith("/requested-packages.txt"):
+                input_kind = "requested-packages"
+            elif input_key.endswith(".requirements.txt"):
+                input_kind = "requirements-lock"
+            else:
+                input_kind = "environment-yaml"
             active_by_candidate[(candidate_name, input_kind)] = {
                 "execution_id": execution.get("name"),
                 "execution_arn": execution_arn,
@@ -1889,7 +2035,7 @@ def create_app() -> Flask:
         groups = []
         for candidate in candidate_groups():
             row = dict(candidate)
-            for field_name in ("environment", "requirements"):
+            for field_name in ("environment", "requirements", "requested"):
                 artifact = row.get(field_name)
                 if not artifact:
                     continue
@@ -1906,6 +2052,7 @@ def create_app() -> Flask:
         artifact_map = {
             "environment": "environment-yaml",
             "requirements": "requirements-lock",
+            "requested": "requested-packages",
         }
         input_kind = artifact_map.get(artifact_name)
         if not input_kind:
@@ -1938,7 +2085,7 @@ def create_app() -> Flask:
             return
         bucket = str(candidate_source.get("s3_bucket") or "").strip() or python_input_bucket_name()
         key = str(candidate_source.get("input_object_key") or "").strip()
-        content_type = "text/plain" if input_kind == "requirements-lock" else "application/x-yaml"
+        content_type = "text/plain" if input_kind in {"requirements-lock", "requested-packages"} else "application/x-yaml"
         s3_put_bytes(
             bucket,
             key,
@@ -2150,6 +2297,8 @@ def create_app() -> Flask:
         for candidate in candidate_files():
             if candidate.get("input_kind") == "requirements-lock":
                 key = f"inputs/python/candidates/{candidate['name']}/requirements.lock.requirements.txt"
+            elif candidate.get("input_kind") == "requested-packages":
+                key = f"inputs/python/candidates/{candidate['name']}/requested-packages.txt"
             else:
                 key = f"inputs/python/candidates/{candidate['name']}/environment.yml"
             group = ensure_group("python", "", key)
@@ -2465,8 +2614,8 @@ def create_app() -> Flask:
         stop_status = str(request.args.get("stop_status") or "").strip().lower()
         stop_execution = str(request.args.get("stop_execution") or "").strip()
         try:
-            latest_r = attach_input_context("r", load_pointer("r", "latest-successful"))
-            latest_python = attach_input_context("python", load_pointer("python", "latest-successful"))
+            latest_r = attach_input_context("r", latest_existing_successful_run("r"))
+            latest_python = attach_input_context("python", latest_existing_successful_run("python"))
             approved_r = attach_input_context("r", load_pointer("r", "current-approved"))
             approved_python = attach_input_context("python", load_pointer("python", "current-approved"))
             active = active_runs()
@@ -2494,6 +2643,7 @@ def create_app() -> Flask:
             if failed_python:
                 failed_python = attach_input_context("python", dict(failed_python))
                 failed_python["root_cause"] = latest_root_cause("python", failed_python)
+            approval_queue, materialization_queue = dashboard_queues(active)
         except AwsAuthExpiredError as exc:
             auth_error = str(exc)
             latest_r = None
@@ -2503,6 +2653,8 @@ def create_app() -> Flask:
             active = []
             failed_r = None
             failed_python = None
+            approval_queue = []
+            materialization_queue = []
         return render_template(
             "index.html",
             latest_r=latest_r,
@@ -2512,6 +2664,8 @@ def create_app() -> Flask:
             failed_r=failed_r,
             failed_python=failed_python,
             active_runs=active,
+            approval_queue=approval_queue,
+            materialization_queue=materialization_queue,
             auth_error=auth_error,
             stop_status=stop_status,
             stop_execution=stop_execution,
@@ -2641,7 +2795,7 @@ def create_app() -> Flask:
         upload = request.files.get("artifact_file")
         if not candidate_name or "/" in candidate_name or "\\" in candidate_name:
             abort(400, "A valid candidate name is required")
-        if artifact_name not in {"environment", "requirements"}:
+        if artifact_name not in {"environment", "requirements", "requested"}:
             abort(400, "Unsupported candidate artifact type")
         if destination not in {"local", "s3"}:
             abort(400, "Unsupported upload destination")
@@ -2657,10 +2811,15 @@ def create_app() -> Flask:
             local_path = repo_root() / "candidates" / f"{candidate_name}.yml"
             input_object_key = f"inputs/python/candidates/{candidate_name}/environment.yml"
             content_type = "application/x-yaml"
-        else:
+        elif artifact_name == "requirements":
             input_kind = "requirements-lock"
             local_path = repo_root() / "candidates" / f"{candidate_name}.requirements.txt"
             input_object_key = f"inputs/python/candidates/{candidate_name}/requirements.lock.requirements.txt"
+            content_type = "text/plain"
+        else:
+            input_kind = "requested-packages"
+            local_path = repo_root() / "candidates" / f"{candidate_name}.requested.txt"
+            input_object_key = f"inputs/python/candidates/{candidate_name}/requested-packages.txt"
             content_type = "text/plain"
 
         if destination == "local":
@@ -2699,7 +2858,11 @@ def create_app() -> Flask:
             candidate_source=candidate_source,
             platform=platform,
             input_kind="environment-yaml",
-            materialize_after_scan=True,
+            # Environment blueprints stop after package validation and
+            # vulnerability analysis. Materialization is an approval-gated
+            # follow-up, not part of the initial candidate scan.
+            materialize_after_scan=False,
+            scan_only=str(request.form.get("scan_only") or "").lower() == "true",
         )
 
     @app.route("/candidates/python/<candidate_name>/start-requirements", methods=["POST"])
@@ -2721,6 +2884,74 @@ def create_app() -> Flask:
             platform=platform,
             input_kind="requirements-lock",
             materialize_after_scan=False,
+            scan_only=False,
+        )
+
+    @app.route("/candidates/python/<candidate_name>/start-requested", methods=["POST"])
+    def start_python_requested_candidate(candidate_name: str):
+        safe_name = candidate_name.strip()
+        if not safe_name or "/" in safe_name or "\\" in safe_name:
+            abort(400, "Invalid candidate name")
+        candidate_source = resolve_python_candidate_source(safe_name, "requested-packages")
+        if not candidate_source:
+            abort(404, "Requested package list not found")
+
+        platform = request.form.get("platform", "linux-amd64")
+        if platform not in {"linux-amd64", "linux-arm64"}:
+            abort(400, "Requested Python package scans currently support linux-amd64 and linux-arm64")
+
+        return launch_python_candidate_scan(
+            candidate_name=safe_name,
+            candidate_source=candidate_source,
+            platform=platform,
+            input_kind="requested-packages",
+            materialize_after_scan=True,
+            scan_only=False,
+        )
+
+    @app.route("/candidates/python/start-existing-requirements", methods=["POST"])
+    def start_existing_python_requirements():
+        input_object_key = str(request.form.get("input_object_key") or "").strip()
+        if not input_object_key or input_object_key.startswith("/") or ".." in input_object_key.split("/"):
+            abort(400, "A valid S3 object key is required")
+        if not input_object_key.endswith(".txt"):
+            abort(400, "The existing Python input must be a requirements .txt file")
+
+        platform = request.form.get("platform", "linux-amd64")
+        if platform not in {"linux-amd64", "linux-arm64"}:
+            abort(400, "Requirements-only Python scans currently support linux-amd64 and linux-arm64")
+
+        input_bucket = python_input_bucket_name()
+        if not input_bucket:
+            abort(500, "Python input bucket could not be resolved")
+        try:
+            s3_head_object(
+                input_bucket,
+                input_object_key,
+                region=app.config["AWS_REGION"],
+                profile=app.config["AWS_PROFILE"],
+            )
+        except AwsAuthExpiredError:
+            raise
+        except Exception:
+            abort(404, f"S3 input object was not found: s3://{input_bucket}/{input_object_key}")
+
+        filename = input_object_key.rsplit("/", 1)[-1]
+        candidate_name = filename[: -len(".requirements.txt")] if filename.endswith(".requirements.txt") else Path(filename).stem
+        candidate_name = candidate_name or "existing-requirements"
+        input_kind = "requested-packages" if input_object_key.endswith("/requested-packages.txt") else "requirements-lock"
+        materialize_after_scan = input_kind == "requested-packages" or str(request.form.get("materialize_after_scan") or "").lower() == "true"
+        return launch_python_candidate_scan(
+            candidate_name=candidate_name,
+            candidate_source={
+                "source": "s3",
+                "s3_bucket": input_bucket,
+                "input_object_key": input_object_key,
+            },
+            platform=platform,
+            input_kind=input_kind,
+            materialize_after_scan=materialize_after_scan,
+            scan_only=False,
         )
 
     def launch_python_candidate_scan(
@@ -2730,6 +2961,7 @@ def create_app() -> Flask:
         platform: str,
         input_kind: str,
         materialize_after_scan: bool,
+        scan_only: bool,
     ):
         stack = describe_stack(app.config["PYTHON_STACK_NAME"])
         input_bucket = stack_output_value(stack, "InputBucketName")
@@ -2755,13 +2987,13 @@ def create_app() -> Flask:
                 auth_error=None,
                 already_running=True,
                 input_kind=input_kind,
-                scan_mode="build-artifacts" if materialize_after_scan and input_kind == "requirements-lock" else input_kind,
+                scan_mode="resolve-and-scan" if input_kind == "requested-packages" else ("build-artifacts" if materialize_after_scan and input_kind == "requirements-lock" else input_kind),
             ), 409
 
         timestamp = utc_compact_timestamp()
         execution_name = f"python-scan-{timestamp}-{uuid.uuid4().hex[:8]}"
         if candidate_source.get("source") == "local":
-            content_type = "text/plain" if input_kind == "requirements-lock" else "application/x-yaml"
+            content_type = "text/plain" if input_kind in {"requirements-lock", "requested-packages"} else "application/x-yaml"
             s3_put_bytes(
                 input_bucket,
                 input_object_key,
@@ -2775,6 +3007,7 @@ def create_app() -> Flask:
             "input_object_key": input_object_key,
             "input_type": input_kind,
             "materialize_after_scan": str(materialize_after_scan).lower(),
+            "scan_only": str(scan_only).lower(),
             "evidence_bucket": evidence_bucket,
             "evidence_prefix": app.config["CATALOG_PREFIX"],
             "ephemeral_bucket": ephemeral_bucket,
@@ -2811,7 +3044,7 @@ def create_app() -> Flask:
             auth_error=None,
             already_running=False,
             input_kind=input_kind,
-            scan_mode="build-artifacts" if materialize_after_scan and input_kind == "requirements-lock" else input_kind,
+            scan_mode="resolve-and-scan" if input_kind == "requested-packages" else ("build-artifacts" if materialize_after_scan and input_kind == "requirements-lock" else input_kind),
         )
 
     @app.route("/runs/<ecosystem>/<execution_id>")
@@ -2855,6 +3088,8 @@ def create_app() -> Flask:
         selected_platform = next((item for item in record.get("platforms", []) if item.get("platform") == platform), None)
         if not selected_platform or not selected_platform.get("supports_artifact_build"):
             abort(409, "This run does not support deferred artifact generation")
+        if not bool(record.get("approved")):
+            abort(409, "Package approval is required before deferred artifact generation")
 
         stack = describe_stack(app.config["PYTHON_STACK_NAME"])
         input_bucket = stack_output_value(stack, "InputBucketName")
@@ -2875,6 +3110,7 @@ def create_app() -> Flask:
             "input_object_key": source_input_key,
             "input_type": "requirements-lock",
             "materialize_after_scan": "true",
+            "scan_only": "false",
             "evidence_bucket": evidence_bucket,
             "evidence_prefix": app.config["CATALOG_PREFIX"],
             "ephemeral_bucket": ephemeral_bucket,
@@ -3577,6 +3813,7 @@ def create_app() -> Flask:
         bucket = request.args.get("bucket") or app.config["CATALOG_BUCKET"]
         key = request.args.get("key")
         download_name = str(request.args.get("name") or "").strip()
+        inline = str(request.args.get("inline") or "").strip().lower() == "true"
         if not key:
             abort(400)
         if download_name:
@@ -3594,9 +3831,9 @@ def create_app() -> Flask:
                 abort(500)
             return send_file(
                 io.BytesIO(payload),
-                as_attachment=True,
+                as_attachment=not inline,
                 download_name=download_name,
-                mimetype="application/octet-stream",
+                mimetype="text/csv" if download_name.lower().endswith(".csv") else "application/octet-stream",
             )
         try:
             url = s3_presign(
@@ -3610,6 +3847,43 @@ def create_app() -> Flask:
         except Exception:
             abort(500)
         return redirect(url, code=302)
+
+    @app.route("/view-csv")
+    def view_csv():
+        """Render a CSV as HTML so browsers do not need to display text/csv."""
+        bucket = request.args.get("bucket") or app.config["CATALOG_BUCKET"]
+        key = request.args.get("key")
+        display_name = str(request.args.get("name") or Path(key or "csv").name).strip()
+        if not key:
+            abort(400)
+        try:
+            payload = s3_get_bytes(
+                bucket,
+                key,
+                region=app.config["AWS_REGION"],
+                profile=app.config["AWS_PROFILE"],
+                timeout=600,
+            )
+        except AwsAuthExpiredError as exc:
+            return render_template("download_error.html", auth_error=str(exc), key=key), 401
+        except Exception:
+            abort(500)
+
+        # Keep the browser view bounded while leaving the original download intact.
+        truncated = len(payload) > 5 * 1024 * 1024
+        text = payload[: 5 * 1024 * 1024].decode("utf-8-sig", errors="replace")
+        rows = list(csv.reader(io.StringIO(text)))
+        headers = rows[0] if rows else []
+        data_rows = rows[1:] if rows else []
+        return render_template(
+            "csv_view.html",
+            auth_error=None,
+            display_name=display_name,
+            key=key,
+            headers=headers,
+            rows=data_rows,
+            truncated=truncated,
+        )
 
     return app
 

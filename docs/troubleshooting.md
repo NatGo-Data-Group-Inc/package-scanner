@@ -50,6 +50,27 @@ Fix:
 
 - Redeploy stack with `scripts/deploy-cfn.sh` including `--deployment-lock-token`.
 
+### Error: `requirements-lock input ... without an exact '==' pin`
+
+Cause:
+
+- A `requirements-lock` input contains lines that are not exact pins: bare
+  names (`numpy`), ranges (`numpy>=1.26`), wildcards (`numpy==1.*`), or
+  `-r`/`-c`/`-e` includes. A lock is scanned exactly as supplied, so unpinned
+  lines would resolve to whatever is current and the environment approved would
+  not be the one submitted.
+- Raised by `scripts/check-requirements-pinned.py`, from `start-python-scan.sh`
+  before upload (exit `2`) and from the scan container before anything is
+  installed.
+
+Fix:
+
+1. Pin every listed line as `name==version`, using the versions the source
+   environment actually runs.
+2. If current versions are genuinely intended, submit with
+   `--input-type requested-packages` instead, and say so in anything handed to
+   Cyber.
+
 ## 2) Deployment Failures
 
 ### Error: `Template not found`
@@ -233,7 +254,8 @@ Fix:
 
 Operator note:
 
-- The current Linux runtime is `ubuntu:24.04`.
+- The current Linux runtime is Rocky Linux 8, an EL8/RHEL 8-compatible base.
+- The utility runtime uses Python 3.11 from the EL8 image.
 - The worker exports `CONDA_OVERRIDE_GLIBC` dynamically from the host.
 - On `linux-amd64`, it also exports `CONDA_OVERRIDE_ARCHSPEC=x86_64_v3`.
 
