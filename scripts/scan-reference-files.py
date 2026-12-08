@@ -4,7 +4,8 @@
     python3 scripts/scan-reference-files.py <folder-or-file> --out <evidence-dir> [--policy policy.json]
 
 Exit status: 0 PASS, 3 REVIEW (a person must look), 4 FAIL (blocked), 2 usage error.
-Writes manifest.csv, findings.csv, coverage.csv and summary.json to --out.
+Writes manifest.csv, findings.csv, coverage.csv, source-verification.csv and summary.json to --out.
+Published checksum files in the submission (x.md5, md5checksums.txt, SHA256SUMS ...) are verified.
 """
 import argparse
 import sys
@@ -46,6 +47,9 @@ def main(argv=None) -> int:
     cov = summary["coverage"]
     if cov["files_not_fully_checked"]:
         print(f"coverage: {cov['files_not_fully_checked']} file(s) not fully checked; see coverage.csv")
+    sv = summary["source_verification"]["by_status"]
+    if sv:
+        print("source checksums:", ", ".join(f"{k} {v}" for k, v in sv.items()))
     print(f"malware scanner: {summary['malware_scanner']}")
     print(f"evidence: {args.out}")
     return EXIT[summary["verdict"]]

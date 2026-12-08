@@ -9,6 +9,8 @@ from __future__ import annotations
 import bz2
 import gzip
 import lzma
+import shutil
+import subprocess
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,11 +28,11 @@ class FileType:
 # Extensions we expect for each kind; a known extension on the wrong content is a mismatch.
 EXPECTED_EXTENSIONS = {
     "csv": {".csv"}, "tsv": {".tsv", ".tab"}, "json": {".json", ".geojson"}, "text": {".txt", ".log", ".md", ".xml", ".yaml", ".yml"},
-    "fasta": {".fa", ".fasta", ".fna", ".faa", ".ffn"}, "fastq": {".fq", ".fastq"}, "vcf": {".vcf"},
+    "fasta": {".fa", ".fasta", ".fna", ".faa", ".ffn", ".fas", ".fsa"}, "html": {".html", ".htm"}, "fastq": {".fq", ".fastq"}, "vcf": {".vcf"},
     "bam": {".bam"}, "cram": {".cram"}, "hdf5": {".h5", ".hdf5", ".h5ad", ".loom"}, "parquet": {".parquet"},
     "sqlite": {".sqlite", ".db", ".sqlite3"}, "pdf": {".pdf"},
     "xlsx": {".xlsx", ".xlsm"}, "docx": {".docx", ".docm"}, "pptx": {".pptx", ".pptm"}, "ole2": {".xls", ".doc", ".ppt", ".msi"},
-    "zip": {".zip"}, "tar": {".tar"}, "gzip": {".gz", ".tgz", ".bgz"}, "bzip2": {".bz2", ".tbz2"}, "xz": {".xz", ".txz"},
+    "zip": {".zip"}, "tar": {".tar"}, "gzip": {".gz", ".tgz", ".bgz"}, "compress": {".z", ".taz"}, "bzip2": {".bz2", ".tbz2"}, "xz": {".xz", ".txz"},
     "png": {".png"}, "jpeg": {".jpg", ".jpeg"}, "gif": {".gif"}, "tiff": {".tif", ".tiff"},
 }
 EXTENSION_KINDS = {ext: kind for kind, exts in EXPECTED_EXTENSIONS.items() for ext in exts}
@@ -47,6 +49,46 @@ def _peek_decompressed(path: Path, opener) -> bytes:
             return handle.read(HEAD_BYTES)
     except (OSError, EOFError, lzma.LZMAError, ValueError):
         return b""
+
+
+def open_unix_compress(path: Path):
+    """Stream a Unix compress (.Z) file through `gzip -dc`; None if gzip is not installed.
+
+    Python has no LZW decoder; gzip reads .Z on Linux and macOS. The caller reads
+    proc.stdout and must call finish_unix_compress afterwards.
+    """
+    gzip_bin = shutil.which("gzip")
+    if not gzip_bin:
+        return None
+    return subprocess.Popen([gzip_bin, "-dc", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def finish_unix_compress(proc, complete: bool) -> str | None:
+    """Stop the decompressor; return an error message if it failed on a fully read stream."""
+    if not complete:
+        proc.kill()
+    proc.stdout.close()
+    err = proc.stderr.read().decode("utf-8", "replace").strip()
+    proc.stderr.close()
+    code = proc.wait()
+    if complete and code != 0:
+        return err or f"gzip exited {code}"
+    return None
+
+
+def _peek_unix_compress(path: Path) -> bytes:
+    proc = open_unix_compress(path)
+    if proc is None:
+        return b""
+    head = proc.stdout.read(HEAD_BYTES)
+    finish_unix_compress(proc, complete=False)
+    return head
+
+
+def looks_like_html(text: str) -> bool:
+    """A web page: what a download returns instead of data when a server is down or a link has moved."""
+    start = text[:1024].lower()
+    return start.startswith(("<!doctype html", "<html")) or (start.startswith("<") and "<html" in start[:512])
 
 
 def _text_kind(head: bytes, path: Path) -> tuple[str, str] | None:
@@ -69,6 +111,8 @@ def _text_kind(head: bytes, path: Path) -> tuple[str, str] | None:
             text = head[: error.start].decode("utf-8", errors="ignore")
     stripped = text.lstrip("﻿ \t\r\n")
     ext = file_extension(path)
+    if looks_like_html(stripped):
+        return "html", "text"
     if stripped.startswith("##fileformat=VCF"):
         return "vcf", "genomic"
     if stripped.startswith(">") and ext not in {".csv", ".tsv", ".txt"}:
@@ -153,6 +197,13 @@ def identify(path: Path) -> FileType:
         if text and text[1] in {"genomic", "tabular"}:
             return FileType(text[0], text[1], f"{label} -> {text[0]}")
         return FileType("gzip", "compressed", label)
+    if head.startswith(b"\x1f\x9d"):
+        inner = _peek_unix_compress(path)
+        if not inner:
+            return FileType("compress", "compressed", "unix compress (.Z); gzip not available to read it")
+        if _inner_kind(inner) == "tar":
+            return FileType("tar", "archive", "compress -> tar")
+        return FileType("compress", "compressed", "unix compress (.Z)")
     if head.startswith(b"BZh"):
         inner = _peek_decompressed(path, bz2.open)
         return FileType("tar", "archive", "bzip2 -> tar") if _inner_kind(inner) == "tar" else FileType("bzip2", "compressed")
@@ -200,7 +251,7 @@ def extension_mismatch(path: Path, file_type: FileType) -> str | None:
     if expected is None or expected == file_type.kind:
         return None
     compatible = {("csv", "text"), ("tsv", "text"), ("text", "csv"), ("text", "tsv"), ("text", "json"), ("json", "text"),
-                  ("xlsx", "ooxml"), ("gzip", "tar"), ("bzip2", "tar"), ("xz", "tar"), ("text", "script")}
+                  ("xlsx", "ooxml"), ("gzip", "tar"), ("bzip2", "tar"), ("xz", "tar"), ("compress", "tar"), ("text", "script")}
     if (expected, file_type.kind) in compatible:
         return None
     return f"extension {ext} suggests {expected}, content is {file_type.kind}"

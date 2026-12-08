@@ -6,6 +6,9 @@ Writes to the output directory:
   manifest.csv   every file, including those found inside archives (path, size, sha256, type)
   findings.csv   every finding with the action the policy assigns
   coverage.csv   for every file, which checks ran and which did not, and why
+  source-verification.csv
+                 every submitted file checked against the checksums its source
+                 published (MATCH, MISMATCH, NO_PUBLISHED_CHECKSUM, CHECKSUM_FILE)
   summary.json   overall verdict, counts, policy, tool versions
 """
 from __future__ import annotations
@@ -17,14 +20,14 @@ import hashlib
 import json
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from . import checks, extract
+from . import checks, extract, sources
 from .identify import FileType, extension_mismatch, identify
 from .policy import Policy, verdict_for
 
-TOOL_VERSION = "0.1"
-SPLITTABLE = {"zip", "tar", "gzip", "bzip2", "xz"}
+TOOL_VERSION = "0.2"
+SPLITTABLE = {"zip", "tar", "gzip", "bzip2", "xz", "compress"}
 
 
 @dataclass
@@ -34,20 +37,27 @@ class FileRecord:
     sha256: str
     file_type: FileType
     parent: str = ""
+    md5: str = ""
     findings: list[checks.Finding] = field(default_factory=list)
     ran: list[str] = field(default_factory=list)
     skipped: dict[str, str] = field(default_factory=dict)
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
+def hash_file(path: Path, algorithms: tuple[str, ...] = ("sha256", "md5")) -> dict[str, str]:
+    """Hash a file once for several algorithms (md5 is what most sources publish)."""
+    digests = {name: hashlib.new(name) for name in algorithms}
     with open(path, "rb") as handle:
         while True:
             chunk = handle.read(checks.CHUNK)
             if not chunk:
                 break
-            digest.update(chunk)
-    return digest.hexdigest()
+            for digest in digests.values():
+                digest.update(chunk)
+    return {name: digest.hexdigest() for name, digest in digests.items()}
+
+
+def sha256_file(path: Path) -> str:
+    return hash_file(path, ("sha256",))["sha256"]
 
 
 class Scanner:
@@ -64,7 +74,8 @@ class Scanner:
     def add(self, real: Path, display: str, parent: str = "", depth: int = 0) -> None:
         ft = identify(real)
         size = real.stat().st_size
-        record = FileRecord(display, size, sha256_file(real), ft, parent)
+        digests = hash_file(real)
+        record = FileRecord(display, size, digests["sha256"], ft, parent, md5=digests["md5"])
         self.records.append(record)
         self.on_disk[display] = real
 
@@ -90,7 +101,7 @@ class Scanner:
             if ft.kind == "zip":
                 result = extract.extract_zip(real, target, self.budget, self.limits)
             elif ft.kind == "tar":
-                result = extract.extract_tar(real, target, self.budget, self.limits)
+                result = extract.extract_tar(real, target, self.budget, self.limits, unix_compress=ft.detail.startswith("compress"))
             else:
                 result = extract.decompress_single(real, "gzip" if ft.detail.startswith("gzip") else ft.kind, target, self.budget, self.limits)
         except extract.LimitExceeded as error:
@@ -174,18 +185,65 @@ def scan_submission(source: Path, out_dir: Path, policy: Policy | None = None,
                                                   findings=[checks.Finding("ARCHIVE_LINK", "symbolic link in submission not followed")]))
             for path in files:
                 scanner.add(path, path.relative_to(source).as_posix())
+            submitted = [(path, path.relative_to(source).as_posix()) for path in files]
             roots = [source, Path(tmp)]
         else:
             scanner.add(source, source.name)
+            submitted = [(source, source.name)]
             roots = [source, Path(tmp)]
         scanner.malware_pass(roots)
-        summary = write_reports(scanner, out_dir, source, policy, malware, started)
+        verification = verify_sources(scanner, submitted)
+        summary = write_reports(scanner, out_dir, source, policy, malware, started, verification)
     return summary
 
 
+def verify_sources(scanner: Scanner, submitted: list[tuple[Path, str]]) -> dict:
+    """Check each submitted file against any checksum the submission's checksum files publish for it."""
+    expected = sources.collect_expected(submitted)
+    real_by_rel = dict((rel, real) for real, rel in submitted)
+    records = {r.path: r for r in scanner.records if not r.parent}
+    rows = []
+    for rel in sorted(real_by_rel):
+        record = records.get(rel)
+        if record is None:
+            continue
+        if sources.checksum_algorithm(PurePosixPath(rel)):
+            rows.append({"path": rel, "status": "CHECKSUM_FILE", "algorithm": "", "published": "", "computed": "", "listed_in": ""})
+            continue
+        entry = expected.get(rel)
+        if entry is None:
+            rows.append({"path": rel, "status": "NO_PUBLISHED_CHECKSUM", "algorithm": "", "published": "", "computed": "", "listed_in": ""})
+            continue
+        if entry.algorithm == "sha256":
+            computed = record.sha256
+        elif entry.algorithm == "md5":
+            computed = record.md5
+        else:
+            computed = hash_file(real_by_rel[rel], (entry.algorithm,))[entry.algorithm]
+        status = "MATCH" if computed == entry.digest else "MISMATCH"
+        if status == "MISMATCH":
+            record.findings.append(checks.Finding(
+                "SOURCE_CHECKSUM_MISMATCH", f"{entry.algorithm} differs from the checksum published in {entry.listed_in}",
+                f"published {entry.digest}, computed {computed}"))
+        record.ran.append("source-checksum")
+        rows.append({"path": rel, "status": status, "algorithm": entry.algorithm, "published": entry.digest,
+                     "computed": computed, "listed_in": entry.listed_in})
+    listed_not_submitted = sorted(set(expected) - set(real_by_rel))
+    return {"rows": rows, "listed_not_submitted": listed_not_submitted}
+
+
 def write_reports(scanner: Scanner, out_dir: Path, source: Path, policy: Policy,
-                  malware: checks.MalwareScanner, started: datetime.datetime) -> dict:
+                  malware: checks.MalwareScanner, started: datetime.datetime,
+                  verification: dict | None = None) -> dict:
     records = scanner.records
+    verification = verification or {"rows": [], "listed_not_submitted": []}
+    with open(out_dir / "source-verification.csv", "w", newline="", encoding="utf-8") as handle:
+        w = csv.DictWriter(handle, fieldnames=["path", "status", "algorithm", "published", "computed", "listed_in"])
+        w.writeheader()
+        w.writerows(verification["rows"])
+    by_status: dict[str, int] = {}
+    for row in verification["rows"]:
+        by_status[row["status"]] = by_status.get(row["status"], 0) + 1
     with open(out_dir / "manifest.csv", "w", newline="", encoding="utf-8") as handle:
         w = csv.writer(handle)
         w.writerow(["path", "parent", "size_bytes", "sha256", "kind", "family", "detail"])
@@ -232,6 +290,8 @@ def write_reports(scanner: Scanner, out_dir: Path, source: Path, policy: Policy,
         "counts": counts, "files_by_verdict": by_verdict, "findings_by_code": dict(sorted(by_code.items())),
         "files_by_kind": dict(sorted(by_kind.items())),
         "coverage": {"files_not_fully_checked": len(not_fully_checked), "examples": not_fully_checked[:20]},
+        "source_verification": {"by_status": dict(sorted(by_status.items())),
+                                "listed_but_not_submitted": len(verification["listed_not_submitted"])},
         "malware_scanner": malware.version or ("not installed" if not malware.binary else "clamscan"),
         "policy": policy.to_dict(),
     }
