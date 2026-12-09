@@ -10,6 +10,9 @@ Recognised layouts:
   x.md5 / x.sha256 / x.sha512 beside x     one hash, or "hash  name" lines
   md5checksums.txt, MD5SUMS, SHA256SUMS ... "hash  name" lines for the folder
   BSD style lines                           "MD5 (name) = hash"
+  release###.files.installed                NCBI RefSeq's catalog: "md5<TAB>name" for every
+                                            file in the release; it lives in release-catalog/,
+                                            not beside the data, so entries match by file name
 """
 from __future__ import annotations
 
@@ -36,9 +39,18 @@ class Expected:
     listed_in: str        # the checksum file, relative to the submission
 
 
+CATALOG = re.compile(r"^release\d+\.files\.installed$", re.I)
+
+
+def is_catalog(path: PurePosixPath) -> bool:
+    return bool(CATALOG.match(path.name))
+
+
 def checksum_algorithm(path: PurePosixPath) -> str | None:
     """The algorithm a file publishes checksums in, or None if it is not a checksum file."""
     name = path.name.lower()
+    if is_catalog(path):
+        return "md5"
     if name in LIST_NAMES:
         return LIST_NAMES[name]
     return SIDECAR_ALGOS.get(path.suffix.lower())
@@ -82,10 +94,21 @@ def parse_checksum_file(real: Path, rel: PurePosixPath) -> dict[str, Expected]:
 
 
 def collect_expected(files: list[tuple[Path, str]]) -> dict[str, Expected]:
-    """All published checksums in a submission; `files` is (real path, path relative to the submission)."""
+    """All published checksums in a submission; `files` is (real path, path relative to the submission).
+
+    Entries from a release catalog are also keyed "*/<file name>", because the
+    catalog names files without the folder they are downloaded into."""
     expected: dict[str, Expected] = {}
     for real, rel in files:
         posix = PurePosixPath(rel)
         if checksum_algorithm(posix):
-            expected.update(parse_checksum_file(real, posix))
+            entries = parse_checksum_file(real, posix)
+            expected.update(entries)
+            if is_catalog(posix):
+                for target, entry in entries.items():
+                    expected.setdefault("*/" + PurePosixPath(target).name, entry)
     return expected
+
+
+def lookup(expected: dict[str, Expected], rel: str) -> Expected | None:
+    return expected.get(rel) or expected.get("*/" + PurePosixPath(rel).name)

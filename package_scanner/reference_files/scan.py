@@ -210,7 +210,7 @@ def verify_sources(scanner: Scanner, submitted: list[tuple[Path, str]]) -> dict:
         if sources.checksum_algorithm(PurePosixPath(rel)):
             rows.append({"path": rel, "status": "CHECKSUM_FILE", "algorithm": "", "published": "", "computed": "", "listed_in": ""})
             continue
-        entry = expected.get(rel)
+        entry = sources.lookup(expected, rel)
         if entry is None:
             rows.append({"path": rel, "status": "NO_PUBLISHED_CHECKSUM", "algorithm": "", "published": "", "computed": "", "listed_in": ""})
             continue
@@ -228,7 +228,7 @@ def verify_sources(scanner: Scanner, submitted: list[tuple[Path, str]]) -> dict:
         record.ran.append("source-checksum")
         rows.append({"path": rel, "status": status, "algorithm": entry.algorithm, "published": entry.digest,
                      "computed": computed, "listed_in": entry.listed_in})
-    listed_not_submitted = sorted(set(expected) - set(real_by_rel))
+    listed_not_submitted = sorted(k for k in set(expected) - set(real_by_rel) if not k.startswith("*/"))
     return {"rows": rows, "listed_not_submitted": listed_not_submitted}
 
 
