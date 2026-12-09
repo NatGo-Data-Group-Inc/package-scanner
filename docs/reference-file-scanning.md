@@ -5,7 +5,7 @@ and anything else a team submits) for content risks. Data files have no CVEs;
 the risks are malware, hidden executables and macros, booby-trapped archives,
 secrets, and content that executes when opened.
 
-Status: engine and CLI, run locally. Not yet wired into the AWS pipeline.
+Status: engine and CLI; approved-source loads run in AWS (below).
 Cyber approved the evidence set (inventory, findings, coverage, summary, source
 verification) on 8 Dec 2026; the finding-by-finding policy is still the
 provisional default.
@@ -102,15 +102,76 @@ checks, so a 10 GB file takes minutes and a 170 GB file about two hours.
 ClamAV cannot scan files above roughly 4 GB; such files are reported as
 `MALWARE_NOT_SCANNED`, and how to treat them is a policy decision for Cyber.
 
+## Approved-source loads (AWS)
+
+Monthly loads of public reference data run in AWS from an **approved source
+list**: a JSON file, reviewed like code, naming each source's URL, which files
+to take, and where they go (`config/reference-sources.example.json`). The task
+only downloads from URLs on the list. It never runs shell commands from a
+spreadsheet, and it refuses redirects to another host (a server's maintenance
+or login page is the usual culprit).
+
+Each load (`scripts/run-reference-load.py`, `package_scanner/reference_files/load.py`):
+
+1. **Fetches only what changed** since the last load. The per-source state in
+   `s3://<data-bucket>/state/<source>.json` records each file's index date and
+   size, HTTP headers and SHA-256. Published checksum files are always fetched.
+2. **Scans in batches** (`--batch-gib`, default 200) so a multi-terabyte source
+   fits on one data volume. Checksum files are fetched first and copied into
+   every batch they cover, so verification doesn't depend on batch boundaries.
+3. **Publishes:** files whose verdict is PASS go to
+   `s3://<data-bucket>/loads/<load>/data/`. Anything REVIEW or FAIL goes to
+   `.../held/` and is not recorded as loaded, so it is fetched and scanned
+   again next time.
+4. **Writes evidence** per batch to
+   `s3://<evidence-bucket>/evidence/reference/<load>/<source>/batch-NNNN/`: the
+   five approved files plus `provenance.csv` (URL, final URL, http/https,
+   remote date, size, SHA-256, verdict, data or held). A load summary goes to
+   `.../<load>/load-summary.json` and `loads/<load>/load-summary.json`.
+
+Exit status: 0 PASS, 3 REVIEW (files held), 4 FAIL, 5 some downloads failed
+(the rest of the load still ran), 6 ClamAV signatures could not be refreshed.
+
+`--plan` lists what a load would fetch and roughly how big it is, without
+downloading. Use it to scope a new source.
+
+A source can carry a `policy` override (`actions`, `allowed_kinds_add`) for
+decisions Cyber makes about that source, such as binary index files from an
+approved source with a checksum match.
+
+### AWS resources (`deployment/cfn/reference-ecs-stack.yaml`)
+
+One ECS-on-EC2 worker (m7i.xlarge by default) with an encrypted 2 TB gp3 data
+volume at `/data`, deleted with the instance. The auto-scaling group sits at 0
+between loads. Also: the task definition (pinned image tag), a private
+TLS-only data bucket (retained if the stack is deleted), an immutable-tag ECR
+repository, a log group, and a CodeBuild project that builds the image from
+`git archive HEAD`. The task role can write only to the data bucket and to
+`evidence/reference/` in the evidence bucket, and cannot delete.
+
+```bash
+P=AdministratorAccess-807497180525
+# 1. create or update the stack, pointing the task at the commit you will build
+scripts/deploy-reference-ecs-cfn.sh --profile $P --expected-account-id 807497180525 --image-tag $(git rev-parse --short=7 HEAD)
+# 2. build and push that commit's image in CodeBuild (no local Docker)
+scripts/build-reference-image.sh --profile $P
+# 3. run a load; waits, then scales the worker back to 0
+scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 2026-12 [--only id1,id2]
+```
+
 ## Open items
 
 - Cyber's finding-by-finding criteria (which findings block, which types may
   pass). The evidence set itself is approved.
 - `.LIB` and gzipped legacy Excel (`.xls.gz`) from the biobank format list are
   not yet handled specifically.
-- An intake step for approved public sources: incremental sync, recording each
-  file's source URL and download time, and keeping the published checksum
-  files with the data.
+- The final approved source list (Kym is rewriting the download commands);
+  VFDB sits behind an anti-bot firewall and cannot be fetched automatically.
+- A schedule for monthly loads (today they are started by hand), and the
+  worker scaling itself down when a load ends without anyone waiting on it.
+- NCBI GenBank genomes: a recursive listing of genomes/all/GCA is millions of
+  folders; enumerating from assembly_summary_genbank.txt would be faster.
+- Parallel scanning: the scanner is single-threaded (tens of MB/s on text).
 - Files over ClamAV's ~4 GB limit: proposal for Cyber is published-checksum
   match plus format validation for genomic data.
 - ClamAV and `oletools` in the scan image; offline signature database updates

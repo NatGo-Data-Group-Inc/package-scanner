@@ -1,0 +1,37 @@
+{
+  "sources": [
+    {
+      "id": "ncbi-taxonomy-taxdump",
+      "type": "listing",
+      "url": "https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/",
+      "include": ["taxdump.tar.gz", "taxdump.tar.gz.md5"],
+      "dest": "ncbi_taxonomy",
+      "notes": "NCBI publishes an .md5 beside each file; the scanner verifies it."
+    },
+    {
+      "id": "ncbi-amrfinderplus-latest",
+      "type": "listing",
+      "url": "https://ftp.ncbi.nlm.nih.gov/pathogen/Antimicrobial_resistance/AMRFinderPlus/database/latest/",
+      "include": ["AMR_CDS.fa", "ReferenceGeneCatalog.txt"],
+      "dest": "amr/ncbi_amrfinderplus_latest_database"
+    },
+    {
+      "id": "ncbi-genbank-gca-genomic",
+      "type": "listing",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/",
+      "recursive": true,
+      "include": ["*_genomic.fna.gz", "md5checksums.txt"],
+      "exclude": ["*_from_genomic.fna.gz"],
+      "dest": "ncbi_genbank_genomes/genomes/all/GCA",
+      "notes": "Example of a recursive listing. Millions of folders: list it with --plan first."
+    },
+    {
+      "id": "kraken2-viral-20260226",
+      "type": "file",
+      "url": "https://genome-idx.s3.amazonaws.com/kraken/k2_viral_20260226.tar.gz",
+      "dest": "kraken2_bracken/kraken2_viral_plus_bracken_feb_2026",
+      "policy": {"allowed_kinds_add": ["unknown"]},
+      "notes": "Example of a per-source policy override, for when Cyber accepts binary index files from an approved source."
+    }
+  ]
+}

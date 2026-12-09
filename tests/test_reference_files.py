@@ -347,6 +347,31 @@ class SampleRunFixes(unittest.TestCase):
         self.assertEqual(summary["source_verification"]["by_status"]["MATCH"], 2)
 
 
+class RefSeqCatalog(unittest.TestCase):
+    def test_catalog_entries_match_files_in_another_folder(self):
+        import hashlib
+        tmp = Path(tempfile.mkdtemp(prefix="refseq-"))
+        try:
+            sub = tmp / "sub"
+            (sub / "release-catalog").mkdir(parents=True)
+            (sub / "complete").mkdir()
+            good = gzip.compress(b">NC_1\nACGT\n")
+            (sub / "complete" / "complete.1.1.genomic.fna.gz").write_bytes(good)
+            (sub / "complete" / "complete.2.1.genomic.fna.gz").write_bytes(gzip.compress(b">NC_2\nTTTT\n"))
+            (sub / "release-catalog" / "release238.files.installed").write_text(
+                f"{hashlib.md5(good).hexdigest()}\tcomplete.1.1.genomic.fna.gz\n"
+                f"{'0' * 32}\tcomplete.2.1.genomic.fna.gz\n"
+                f"{'1' * 32}\tvertebrate_other.1.1.genomic.fna.gz\n")
+            scan_submission(sub, tmp / "out", malware=checks.MalwareScanner(binary=None))
+            with open(tmp / "out" / "source-verification.csv") as f:
+                rows = {r["path"]: r["status"] for r in csv.DictReader(f)}
+            self.assertEqual(rows["complete/complete.1.1.genomic.fna.gz"], "MATCH")
+            self.assertEqual(rows["complete/complete.2.1.genomic.fna.gz"], "MISMATCH")
+            self.assertEqual(rows["release-catalog/release238.files.installed"], "CHECKSUM_FILE")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class CommandLine(unittest.TestCase):
     def test_exit_codes_and_output(self):
         tmp = Path(tempfile.mkdtemp(prefix="refcli-"))

@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Reference-file scanning: fetch public reference data from an approved source
+  list, scan it, and publish passing files plus evidence. One ECS-on-EC2 worker
+  with a large data volume (scaled to zero between loads), the task, a data
+  bucket for loads and state, and a CodeBuild project that builds the image.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: package-scanner-dev
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets that give instances a public IP (the worker downloads from the internet)
+  EvidenceBucketName:
+    Type: String
+    Description: Existing evidence bucket; evidence goes under evidence/reference/
+  InstanceType:
+    Type: String
+    Default: m7i.xlarge
+  DataVolumeSizeGiB:
+    Type: Number
+    Default: 2000
+    MinValue: 200
+    MaxValue: 16000
+    Description: Scratch for one batch plus its unpacked contents; deleted with the instance
+  ImageTag:
+    Type: String
+    Description: Immutable image tag the task runs (the git commit the image was built from)
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${EnvironmentName}-reference-data-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-image-build-sources
+            Status: Enabled
+            Prefix: build/
+            ExpirationInDays: 30
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  DataBucketTlsOnly:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub '${DataBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${EnvironmentName} reference-file worker (outbound only)'
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-reference-instance-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${EnvironmentName}-reference-instance-profile'
+      Roles: [!Ref InstanceRole]
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-reference-task-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-reference-task-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReferenceData
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - !GetAtt DataBucket.Arn
+                  - !Sub 'arn:aws:s3:::${EvidenceBucketName}'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub '${DataBucket.Arn}/*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub 'arn:aws:s3:::${EvidenceBucketName}/evidence/reference/*'
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${EnvironmentName}-reference-linux-amd64'
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${EnvironmentName}-reference-linux-amd64'
+      LaunchTemplateData:
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        ImageId: '{{resolve:ssm:/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id}}'
+        InstanceType: !Ref InstanceType
+        SecurityGroupIds: [!Ref WorkerSecurityGroup]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 60, VolumeType: gp3, DeleteOnTermination: true, Encrypted: true}
+          - DeviceName: /dev/xvdb
+            Ebs: {VolumeSize: !Ref DataVolumeSizeGiB, VolumeType: gp3, Iops: 6000, Throughput: 500,
+                  DeleteOnTermination: true, Encrypted: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: !Sub '${EnvironmentName}-reference-linux-amd64'}]
+          - ResourceType: volume
+            Tags: [{Key: Name, Value: !Sub '${EnvironmentName}-reference-linux-amd64'}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            # The data volume shows up as an NVMe device on Nitro instances; find the
+            # one that is not the root disk, format it and mount it at /data.
+            ROOT_DEV=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+            DEV=""
+            for i in $(seq 1 60); do
+              DEV=$(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}' | grep -v "/dev/$ROOT_DEV" | head -1 || true)
+              [ -n "$DEV" ] && break
+              sleep 2
+            done
+            [ -n "$DEV" ] || { echo "data volume not found" >&2; exit 1; }
+            mkfs.xfs -f "$DEV"
+            mkdir -p /data
+            mount -o noatime "$DEV" /data
+            echo "ECS_CLUSTER=${Cluster}" >> /etc/ecs/ecs.config
+            echo "ECS_ENABLE_TASK_IAM_ROLE=true" >> /etc/ecs/ecs.config
+            echo "ECS_IMAGE_PULL_BEHAVIOR=always" >> /etc/ecs/ecs.config
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${EnvironmentName}-reference-linux-amd64'
+      MinSize: '0'
+      MaxSize: '1'
+      DesiredCapacity: '0'
+      VPCZoneIdentifier: !Ref SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-reference-linux-amd64'
+          PropagateAtLaunch: true
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${EnvironmentName}/reference-scan-linux'
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules": [{"rulePriority": 1, "description": "keep the last 20 images",
+            "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 20},
+            "action": {"type": "expire"}}]}
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${EnvironmentName}/reference/linux-amd64'
+      RetentionInDays: 90
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${EnvironmentName}-reference-linux-amd64'
+      Cpu: '3072'
+      Memory: '12288'
+      NetworkMode: bridge
+      RequiresCompatibilities: [EC2]
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      Volumes:
+        - Name: data
+          Host: {SourcePath: /data}
+      ContainerDefinitions:
+        - Name: reference-scanner
+          Image: !Sub '${Repository.RepositoryUri}:${ImageTag}'
+          Essential: true
+          MountPoints:
+            - {SourceVolume: data, ContainerPath: /data}
+          Environment:
+            - {Name: DATA_URI, Value: !Sub 's3://${DataBucket}'}
+            - {Name: EVIDENCE_URI, Value: !Sub 's3://${EvidenceBucketName}/evidence/reference'}
+            - {Name: SOURCES_URI, Value: !Sub 's3://${DataBucket}/sources/sources.json'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: reference
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-reference-image-build-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BuildAndPush
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${EnvironmentName}-reference-image*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub '${DataBucket.Arn}/build/*'
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:CompleteLayerUpload,
+                         ecr:DescribeImages, ecr:GetDownloadUrlForLayer, ecr:InitiateLayerUpload,
+                         ecr:PutImage, ecr:UploadLayerPart]
+                Resource: !GetAtt Repository.Arn
+
+  ImageBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${EnvironmentName}-reference-image'
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts: {Type: NO_ARTIFACTS}
+      Source:
+        Type: S3
+        Location: !Sub '${DataBucket}/build/reference-image-source.zip'
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
+            build:
+              commands:
+                - docker build -f docker/reference-linux.Dockerfile -t "$REPO_URI:$IMAGE_TAG" .
+                - docker run --rm --entrypoint sh "$REPO_URI:$IMAGE_TAG" -c "clamscan --version && python3 /opt/package-scanner/scripts/run-reference-load.py --help >/dev/null"
+            post_build:
+              commands:
+                - test "$CODEBUILD_BUILD_SUCCEEDING" = 1
+                - docker push "$REPO_URI:$IMAGE_TAG"
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REPO_URI, Value: !GetAtt Repository.RepositoryUri}
+          - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+
+Outputs:
+  DataBucketName:
+    Value: !Ref DataBucket
+  ClusterName:
+    Value: !Ref Cluster
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup
+  TaskDefinitionArn:
+    Value: !Ref TaskDefinition
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  ImageBuildProject:
+    Value: !Ref ImageBuild
+  LogGroupName:
+    Value: !Ref LogGroup
