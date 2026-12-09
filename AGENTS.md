@@ -39,6 +39,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
 | R Linux workers | ASG `package-scanner-dev-r-linux-amd64`, m7i.xlarge (launch template v5); kept at 0/0/0 between builds to avoid idle cost, raised to max 1 to build (`start-r-scan.sh` then sets min/desired 1) |
+| Reference-file stack (9 Dec 2026) | `cyber-scanner-dev-reference-ecs`: task family `package-scanner-dev-reference-linux-amd64` revision 1, image tag `112798e`; ASG `package-scanner-dev-reference-linux-amd64` (m7i.xlarge, 2 TB data volume), kept at 0/0 between loads; `start-reference-load.sh` raises it and puts it back to 0 when the load ends; data bucket `package-scanner-dev-reference-data-807497180525-us-east-1`; evidence under `evidence/reference/`. See `docs/reference-file-scanning.md` |
 
 Always verify the live image digest and task-definition revision before
 trusting these. A rebuilt image is not active until the running ECS task shows
@@ -476,6 +477,7 @@ stack-protector issue and does not apply to these packages on x86_64.
 
 **Not built yet:**
 
+- **Reference-file loads on a schedule.** Loads are started by hand with `start-reference-load.sh`, which waits for the task and then scales the worker to 0; nothing scales it down if you start with `--no-wait`. The final approved source list is pending (Kym is rewriting the download commands). The reference image has 20 High findings in Debian base packages (no Critical); it runs only in the dev account, but would need them cleared before moving toward the MIP.
 - **Periodic re-scanning.** Approved environments need re-checking roughly
   every 60 days, and nothing schedules that; the only scheduled rule is the
   webapp's idle controller. Keep each environment's pinned input at its own
