@@ -546,6 +546,10 @@ Resources:
               overall = "SUCCEEDED"
               input_type = str(event.get("input_type") or "environment-yaml")
               materialize_after_scan = str(event.get("materialize_after_scan") or "true").lower() == "true"
+              # Prebuilt-image scans keep their own records so they never
+              # replace a Python run's evidence or catalog pointers.
+              eco = "images" if input_type == "image-conda-pins" else "python"
+              input_name = str(event.get("input_object_key") or "").rsplit("/", 1)[-1]
               for result in event["results"]:
                   platform = result["platform"]
                   status = result["status"]
@@ -556,7 +560,23 @@ Resources:
                       "cluster_arn": result.get("clusterArn"),
                       "validated": False,
                   }
-                  if status == "SUCCEEDED":
+                  if status == "SUCCEEDED" and eco == "images":
+                      required = [
+                          f"{prefix}/requirements/images/{platform}/{run_segment}/{input_name}",
+                          f"{prefix}/governance/images/{platform}/{run_segment}/vulnerability-findings.csv",
+                          f"{prefix}/governance/images/{platform}/{run_segment}/summary-by-image.csv",
+                          f"{prefix}/traceability/images/{platform}/{run_segment}/governance-summary.json",
+                          f"{prefix}/traceability/images/{platform}/{run_segment}/run-metadata.json",
+                      ]
+                      missing = [key for key in required if not head_exists(bucket, key)]
+                      platform_summary["bundle_keys"] = []
+                      platform_summary["missing"] = missing
+                      platform_summary["validated"] = not missing
+                      if missing:
+                          platform_summary["status"] = "FAILED"
+                          platform_summary["validation_error"] = "required artifacts missing"
+                          overall = "FAILED"
+                  elif status == "SUCCEEDED":
                       required = [
                           f"{prefix}/requirements/python/{platform}/{run_segment}/requirements.lock.txt",
                           f"{prefix}/traceability/python/{platform}/{run_segment}/materialization-summary.json",
@@ -600,12 +620,12 @@ Resources:
                   "input_uri": f"s3://{event['input_bucket']}/{event['input_object_key']}" if event.get("input_bucket") and event.get("input_object_key") else None,
                   "platforms": platforms,
               }
-              summary_key = f"{prefix}/orchestration/python/{execution_id}/orchestration-summary.json"
+              summary_key = f"{prefix}/orchestration/{eco}/{execution_id}/orchestration-summary.json"
               put_json(bucket, summary_key, summary)
               summary["summary_key"] = summary_key
               record = {
                   "schema_version": 1,
-                  "ecosystem": "python",
+                  "ecosystem": eco,
                   "execution_id": execution_id,
                   "scan_timestamp": timestamp,
                   "started_at": summary["started_at"],
@@ -631,7 +651,7 @@ Resources:
               }
               for platform_summary in platforms:
                   platform = platform_summary["platform"]
-                  traceability_prefix = f"{prefix}/traceability/python/{platform}/{run_segment}/"
+                  traceability_prefix = f"{prefix}/traceability/{eco}/{platform}/{run_segment}/"
                   record["platforms"].append(
                       {
                           "platform": platform,
@@ -644,30 +664,30 @@ Resources:
                           "error": platform_summary.get("error"),
                           "cause": platform_summary.get("cause"),
                           "paths": {
-                              "requirements_prefix": f"{prefix}/requirements/python/{platform}/{run_segment}/",
-                              "env_artifacts_prefix": f"{prefix}/env-artifacts/python/{platform}/{run_segment}/",
-                              "model_results_prefix": f"{prefix}/model-results/python/{platform}/{run_segment}/",
-                              "governance_prefix": f"{prefix}/governance/python/{platform}/{run_segment}/",
+                              "requirements_prefix": f"{prefix}/requirements/{eco}/{platform}/{run_segment}/",
+                              "env_artifacts_prefix": f"{prefix}/env-artifacts/{eco}/{platform}/{run_segment}/",
+                              "model_results_prefix": f"{prefix}/model-results/{eco}/{platform}/{run_segment}/",
+                              "governance_prefix": f"{prefix}/governance/{eco}/{platform}/{run_segment}/",
                               "traceability_prefix": traceability_prefix,
-                              "offline_bundle_prefix": f"{prefix}/packages/offline/python/{platform}/{run_segment}/",
+                              "offline_bundle_prefix": f"{prefix}/packages/offline/{eco}/{platform}/{run_segment}/",
                               "materialization_summary_key": f"{traceability_prefix}materialization-summary.json",
                               "governance_summary_key": f"{traceability_prefix}governance-summary.json",
                               "run_metadata_key": f"{traceability_prefix}run-metadata.json",
-                              "vulnerability_findings_key": f"{prefix}/governance/python/{platform}/{run_segment}/vulnerability-findings.csv",
-                              "remediation_required_key": f"{prefix}/governance/python/{platform}/{run_segment}/remediation-required.csv",
-                              "remediation_exceptions_key": f"{prefix}/governance/python/{platform}/{run_segment}/remediation-exceptions.csv",
-                              "remediation_spreadsheet_key": f"{prefix}/governance/python/{platform}/{run_segment}/remediation-spreadsheet.csv",
-                              "trivy_report_key": f"{prefix}/model-results/python/{platform}/{run_segment}/trivy-sbom-report.json",
-                              "safety_report_key": f"{prefix}/model-results/python/{platform}/{run_segment}/safety-report.json",
+                              "vulnerability_findings_key": f"{prefix}/governance/{eco}/{platform}/{run_segment}/vulnerability-findings.csv",
+                              "remediation_required_key": f"{prefix}/governance/{eco}/{platform}/{run_segment}/remediation-required.csv",
+                              "remediation_exceptions_key": f"{prefix}/governance/{eco}/{platform}/{run_segment}/remediation-exceptions.csv",
+                              "remediation_spreadsheet_key": f"{prefix}/governance/{eco}/{platform}/{run_segment}/remediation-spreadsheet.csv",
+                              "trivy_report_key": f"{prefix}/model-results/{eco}/{platform}/{run_segment}/trivy-sbom-report.json",
+                              "safety_report_key": f"{prefix}/model-results/{eco}/{platform}/{run_segment}/safety-report.json",
                               "osv_report_key": None,
                           },
                       }
                   )
-              record_key = f"{prefix}/catalog/python/runs/{execution_id}.json"
+              record_key = f"{prefix}/catalog/{eco}/runs/{execution_id}.json"
               put_json(bucket, record_key, record)
-              put_json(bucket, f"{prefix}/catalog/python/pointers/latest-run.json", record)
+              put_json(bucket, f"{prefix}/catalog/{eco}/pointers/latest-run.json", record)
               if overall == "SUCCEEDED":
-                  put_json(bucket, f"{prefix}/catalog/python/pointers/latest-successful.json", record)
+                  put_json(bucket, f"{prefix}/catalog/{eco}/pointers/latest-successful.json", record)
               return summary
 
   PythonScanOrchestrationRole:

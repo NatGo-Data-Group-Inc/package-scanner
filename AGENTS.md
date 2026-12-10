@@ -133,6 +133,51 @@ Note that `render_requirements_environment` hardcodes `python=3.13` in the
 environment it generates on this path; it is not used for solving, but it is a
 fidelity wrinkle worth disclosing in anything handed to Cyber.
 
+### Prebuilt images (`image-conda-pins`)
+
+A fourth input type, for teams that build their own container images and
+need only the conda payload checked. Nothing is solved, built or packed, and
+there is no deployable: the requester keeps the images. It runs on the same
+Step Functions state machine and ECS task as Python scans.
+
+Input is the requester's package as a zip: a `manifest.json` listing each
+conda environment with its digest-pinned `source_image` and a pinned
+`environment.yml` (`name==version`, the packages that ship). The format and
+the optional `source_prefix` (where the env lives in the source image,
+default `/usr/local`) are documented at the top of
+`scripts/scan-image-conda-request.py`. `prefix` in the manifest is where the
+requester installs the env in their image; it is recorded, not scanned. A
+samtools env installed at `/opt/samtools` still lives under `/usr/local` in
+its biocontainer.
+
+```bash
+./scripts/start-python-scan.sh \
+  --stack-name cyber-scanner-dev-python-ecs \
+  --input-bucket package-scanner-dev-scan-input-807497180525-us-east-1 \
+  --source-image-request ./<request>.zip \
+  --region us-east-1 --profile AdministratorAccess-807497180525 \
+  --expected-account-id 807497180525 --deployment-lock-token dev-lock-20260306
+```
+
+The zip goes to `inputs/images/<zip name>/<zip>` (a per-request key, never
+the shared fixed key). Evidence is written under the `images` ecosystem, so
+it never replaces Python records: `requirements/images/linux-amd64/<run>/`
+(the zip and its contents), `env-artifacts/images/.../sbom/`,
+`model-results/images/.../grype/` and `logs/`, `governance/images/.../`
+(findings, not-applicable matches with reasons, remediation and exception
+lists, summaries per image and per environment), and
+`traceability/images/.../` (`governance-summary.json`, `run-metadata.json`).
+The run record is `catalog/images/runs/<execution>.json`.
+
+Exit codes: 0 clean, 2 invalid request, 3 Critical/High (the usual gate),
+5 incomplete coverage (a pinned package was not found or nothing was
+scanned, which is what a wrong `source_prefix` looks like), 6 a tool failed.
+Evidence is published for every exit except 2. The same script runs locally
+(`--sbom-dir` reuses existing SBOMs instead of pulling images).
+
+The base OS layer of the requester's image is not covered: that is their
+image scan's job (Trivy in Harbor for the EDGE images).
+
 ---
 
 ## Capturing an environment that already exists
