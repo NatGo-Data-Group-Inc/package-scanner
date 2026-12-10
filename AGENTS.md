@@ -34,7 +34,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Ephemeral bucket | `package-scanner-dev-scan-ephemeral-807497180525-us-east-1` |
 | Linux worker image | Rocky Linux 8, glibc 2.28, utility Python 3.11 |
 | Task family | `package-scanner-dev-python-linux-amd64` |
-| Task revision (8 Dec 2026) | 43, image tag `rhel8-py313-requested-grype-74fe25f-b2` (revision 41 plus Grype) |
+| Task revision (10 Dec 2026) | 44, image tag `rhel8-py313-requested-grype-imagepins-3c0f6b5` (revision 43 plus the `image-conda-pins` input type) |
 | R ECS stack | `cyber-scanner-dev-r-ecs`, lock token `20260407-r-preflight` (differs from Python's) |
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
@@ -56,6 +56,16 @@ the new revision.
 Every other baked-in file was checked unchanged against `16130da`. Verified
 with a materialize test scan (`python-scan-20261110T182111Z-f0d70886`):
 SUCCEEDED, 26 conda packages, nothing missing.
+
+**Revision 44** is revision 43 plus one appended layer carrying
+`run-python-ecs-task.sh` and `scan-image-conda-request.py` from `3c0f6b5`
+(revision 43's copies of the replaced script matched `main` byte for byte
+first). It was registered as a copy of revision 43's task definition with
+only the image changed. The summary Lambda's code was updated in place with
+`aws lambda update-function-code` to the template's code, not through a stack
+update: see the worker-AMI item under "Not built yet". Roll back by
+re-registering revision 43 and restoring the Lambda code from `main` before
+`3c0f6b5`.
 
 **Revision 43** is revision 41 plus one appended layer carrying Syft 1.57.2
 and Grype 0.122.1 (checksums as in the Dockerfile) in `/usr/local/bin`, and
@@ -521,6 +531,14 @@ Known noise: CVE-2023-4039 matches the gcc runtime libraries (`libgcc`,
 stack-protector issue and does not apply to these packages on x86_64.
 
 **Not built yet:**
+
+- **Pinned worker AMIs.** The Python ECS template resolves each worker
+  launch template's AMI from the "recommended" SSM parameter, so any stack
+  update, however unrelated, rolls all three worker pools to the newest ECS
+  AMI (seen 10 Dec 2026: a Lambda-only change set also replaced the Linux,
+  ARM and Windows AMIs). Pin the AMI IDs as parameters and change them
+  deliberately; until then, check every change set for launch-template
+  changes before executing it.
 
 - **Reference-file loads on a schedule.** Loads are started by hand with `start-reference-load.sh`, which waits for the task and then scales the worker to 0; nothing scales it down if you start with `--no-wait`. The final approved source list is pending (Kym is rewriting the download commands). The reference image has 20 High findings in Debian base packages (no Critical); it runs only in the dev account, but would need them cleared before moving toward the MIP.
 - **Periodic re-scanning.** Approved environments need re-checking roughly
