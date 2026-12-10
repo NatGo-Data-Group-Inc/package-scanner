@@ -60,6 +60,12 @@ Optional:
 
 - `--input-object-key <key>`
   - Input object key (default `inputs/python/environment.yml`).
+- `--source-image-request <zip>`
+  - Prebuilt images: upload a request package (`manifest.json` plus pinned
+    environment ymls) and check the conda packages that ship in each image
+    against its digest-pinned source image. Sets `--input-type
+    image-conda-pins` and `--platform-set linux-amd64`; uploads to
+    `inputs/images/<zip name>/<zip>`. See "Prebuilt images" in `AGENTS.md`.
 - `--evidence-bucket <bucket>`
   - Override evidence bucket (otherwise from stack output).
 - `--evidence-prefix <prefix>`

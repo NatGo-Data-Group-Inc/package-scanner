@@ -28,6 +28,9 @@ Use [handoff-runbook.md](./handoff-runbook.md) as the primary day-to-day operato
 - Ensure the correct Python input type is uploaded first:
   - `environment.yml` for a `Blueprint` scan
   - `requirements.txt` for a `Locked` scan
+  - a request zip (`--source-image-request`) for prebuilt images, where only
+    the shipped conda packages are checked (see "Prebuilt images" in
+    `AGENTS.md`)
 - For ECS-backed scans, the launcher now performs a prescan capacity guard on
   the target worker ASG. If `MinSize` or `DesiredCapacity` is below `1`, the
   script raises it to `1` before starting the scan and waits for at least one

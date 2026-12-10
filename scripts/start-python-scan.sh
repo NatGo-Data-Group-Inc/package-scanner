@@ -7,6 +7,7 @@ INPUT_OBJECT_KEY="inputs/python/environment.yml"
 SOURCE_ENVIRONMENT_FILE=""
 SOURCE_REQUIREMENTS_FILE=""
 SOURCE_REQUESTED_FILE=""
+SOURCE_IMAGE_REQUEST=""
 EVIDENCE_BUCKET=""
 EVIDENCE_PREFIX="evidence"
 EPHEMERAL_BUCKET=""
@@ -41,6 +42,11 @@ Optional:
   --source-environment-file <path>        (default: no upload; use existing S3 object)
   --source-requirements-file <path>       (default: no upload; use existing S3 object)
   --source-requested-file <path>         (default: no upload; use existing S3 object)
+  --source-image-request <zip>            prebuilt images: a request package (manifest.json +
+                                          pinned ymls) whose conda payload is checked against
+                                          digest-pinned source images. Sets --input-type
+                                          image-conda-pins and --platform-set linux-amd64;
+                                          uploaded to inputs/images/<zip name>/<zip>.
   --evidence-bucket <bucket>              (default: auto from stack output)
   --evidence-prefix <prefix>              (default: evidence)
   --ephemeral-bucket <bucket>             (default: auto from stack output)
@@ -55,7 +61,7 @@ Optional:
   --remediate-medium <true|false>         (default: true)
   --fail-on-medium <true|false>           (default: false)
   --safety-api-key <key>                  (default: empty/unauthenticated)
-  --input-type <environment-yaml|requirements-lock|requested-packages>
+  --input-type <environment-yaml|requirements-lock|requested-packages|image-conda-pins>
                                            (default: environment-yaml)
   --materialize-after-scan <true|false>   (default: true)
   --scan-only                             scan an existing environment.yml without building it
@@ -72,6 +78,7 @@ while [[ $# -gt 0 ]]; do
     --source-environment-file) SOURCE_ENVIRONMENT_FILE="$2"; shift 2 ;;
     --source-requirements-file) SOURCE_REQUIREMENTS_FILE="$2"; shift 2 ;;
     --source-requested-file) SOURCE_REQUESTED_FILE="$2"; shift 2 ;;
+    --source-image-request) SOURCE_IMAGE_REQUEST="$2"; shift 2 ;;
     --evidence-bucket) EVIDENCE_BUCKET="$2"; shift 2 ;;
     --evidence-prefix) EVIDENCE_PREFIX="$2"; shift 2 ;;
     --ephemeral-bucket) EPHEMERAL_BUCKET="$2"; shift 2 ;;
@@ -112,8 +119,36 @@ if [[ "${PLATFORM_SET}" != "all" && "${PLATFORM_SET}" != "linux-only" && "${PLAT
   echo "Guardrail: --platform-set must be one of: all, linux-only, linux-amd64, linux-arm64, windows-only" >&2
   exit 1
 fi
-if [[ "${INPUT_TYPE}" != "environment-yaml" && "${INPUT_TYPE}" != "requirements-lock" && "${INPUT_TYPE}" != "requested-packages" ]]; then
-  echo "Guardrail: --input-type must be one of: environment-yaml, requirements-lock, requested-packages" >&2
+if [[ -n "${SOURCE_IMAGE_REQUEST}" ]]; then
+  if [[ -n "${SOURCE_ENVIRONMENT_FILE}${SOURCE_REQUIREMENTS_FILE}${SOURCE_REQUESTED_FILE}" ]]; then
+    echo "Guardrail: --source-image-request cannot be combined with another source file." >&2
+    exit 1
+  fi
+  if [[ "${INPUT_TYPE_EXPLICIT}" == "true" && "${INPUT_TYPE}" != "image-conda-pins" ]]; then
+    echo "Guardrail: --source-image-request requires --input-type image-conda-pins." >&2
+    exit 1
+  fi
+  if [[ ! -f "${SOURCE_IMAGE_REQUEST}" || "${SOURCE_IMAGE_REQUEST}" != *.zip ]]; then
+    echo "Source image request must be an existing .zip: ${SOURCE_IMAGE_REQUEST}" >&2
+    exit 1
+  fi
+  INPUT_TYPE="image-conda-pins"
+  # Images are scanned for linux/amd64 only; there is nothing per-platform to build.
+  PLATFORM_SET="linux-amd64"
+  MATERIALIZE_AFTER_SCAN="false"
+  if [[ "${INPUT_OBJECT_KEY}" == "inputs/python/environment.yml" ]]; then
+    request_name="$(basename "${SOURCE_IMAGE_REQUEST}")"
+    # A stable per-request key: never the shared fixed key, so concurrent or
+    # repeat runs cannot overwrite each other's input.
+    INPUT_OBJECT_KEY="inputs/images/${request_name%.zip}/${request_name}"
+  fi
+fi
+if [[ "${INPUT_TYPE}" == "image-conda-pins" && "${PLATFORM_SET}" != "linux-amd64" ]]; then
+  echo "Guardrail: image-conda-pins runs on --platform-set linux-amd64 only." >&2
+  exit 1
+fi
+if [[ "${INPUT_TYPE}" != "environment-yaml" && "${INPUT_TYPE}" != "requirements-lock" && "${INPUT_TYPE}" != "requested-packages" && "${INPUT_TYPE}" != "image-conda-pins" ]]; then
+  echo "Guardrail: --input-type must be one of: environment-yaml, requirements-lock, requested-packages, image-conda-pins" >&2
   exit 1
 fi
 if [[ "${MATERIALIZE_AFTER_SCAN}" != "true" && "${MATERIALIZE_AFTER_SCAN}" != "false" ]]; then
@@ -301,6 +336,10 @@ if [[ -n "${SOURCE_REQUESTED_FILE}" ]]; then
   echo "Uploading ${SOURCE_REQUESTED_FILE} to s3://${INPUT_BUCKET}/${INPUT_OBJECT_KEY}"
   aws s3 cp "${SOURCE_REQUESTED_FILE}" "s3://${INPUT_BUCKET}/${INPUT_OBJECT_KEY}" "${AWS_ARGS[@]}" >/dev/null
 fi
+if [[ -n "${SOURCE_IMAGE_REQUEST}" ]]; then
+  echo "Uploading ${SOURCE_IMAGE_REQUEST} to s3://${INPUT_BUCKET}/${INPUT_OBJECT_KEY}"
+  aws s3 cp "${SOURCE_IMAGE_REQUEST}" "s3://${INPUT_BUCKET}/${INPUT_OBJECT_KEY}" "${AWS_ARGS[@]}" >/dev/null
+fi
 
 if [[ -z "${EVIDENCE_BUCKET}" ]]; then
   EVIDENCE_BUCKET="$(stack_output EvidenceBucketName)"
@@ -411,7 +450,9 @@ EOF
   )"
   printf '%-18s %s\n' "ExecutionName" "${execution_name}"
   printf '%-18s %s\n' "ExecutionArn" "${execution_arn}"
-  printf '%-18s s3://%s/%s/orchestration/python/%s/orchestration-summary.json\n' "SummaryPath" "${EVIDENCE_BUCKET}" "${EVIDENCE_PREFIX}" "${execution_name}"
+  summary_ecosystem="python"
+  if [[ "${INPUT_TYPE}" == "image-conda-pins" ]]; then summary_ecosystem="images"; fi
+  printf '%-18s s3://%s/%s/orchestration/%s/%s/orchestration-summary.json\n' "SummaryPath" "${EVIDENCE_BUCKET}" "${EVIDENCE_PREFIX}" "${summary_ecosystem}" "${execution_name}"
 }
 
 if [[ "${PLATFORM_SET}" == "linux-only" || "${PLATFORM_SET}" == "linux-amd64" || "${PLATFORM_SET}" == "linux-arm64" || "${PLATFORM_SET}" == "windows-only" || "${STACK_NAME}" == *"-python-ecs" ]]; then

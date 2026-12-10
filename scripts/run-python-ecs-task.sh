@@ -224,6 +224,47 @@ trap publish_failure_diagnostics ERR
 mkdir -p "${RUN_DIR}" "${ROOT_PREFIX}" /tmp/scan-input
 input_basename="$(basename "${INPUT_OBJECT_KEY}")"
 aws s3 cp "s3://${INPUT_BUCKET}/${INPUT_OBJECT_KEY}" "/tmp/scan-input/${input_basename}" >/dev/null
+
+# Prebuilt images (image-conda-pins): the requester built the images; we check
+# the conda packages that ship in them against their digest-pinned source
+# images. Nothing is solved, materialized or packed. Evidence goes under the
+# "images" ecosystem so it never replaces a Python run's records.
+if [[ "${INPUT_TYPE}" == "image-conda-pins" ]]; then
+  write_state "image-scan"
+  IMAGE_OUT="${RUN_DIR}/image-scan"
+  export TMPDIR="${RUN_DIR}/tmp"
+  mkdir -p "${TMPDIR}"
+  IMAGE_SCAN_EXIT=0
+  "${PYTHON_BIN}" "${SCRIPT_ROOT}/scan-image-conda-request.py" \
+    --request "/tmp/scan-input/${input_basename}" \
+    --out "${IMAGE_OUT}" \
+    --remediate-medium "${REMEDIATE_MEDIUM:-true}" \
+    --fail-on-medium "${FAIL_ON_MEDIUM:-false}" || IMAGE_SCAN_EXIT=$?
+  write_state "publish"
+  IMG_EVIDENCE="s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}"
+  IMG_SEGMENT="${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}"
+  aws s3 cp "/tmp/scan-input/${input_basename}" "${IMG_EVIDENCE}/requirements/images/${IMG_SEGMENT}/${input_basename}" >/dev/null
+  upload_if_exists "${IMAGE_OUT}/request-error.txt" "${IMG_EVIDENCE}/traceability/images/${IMG_SEGMENT}/request-error.txt"
+  for pair in "request:requirements" "sbom:env-artifacts" "grype:model-results" "logs:model-results" "governance:governance"; do
+    src="${pair%%:*}"; area="${pair##*:}"
+    if [[ -d "${IMAGE_OUT}/${src}" ]]; then
+      dest="${IMG_EVIDENCE}/${area}/images/${IMG_SEGMENT}"
+      [[ "${src}" == "governance" ]] || dest="${dest}/${src}"
+      aws s3 cp "${IMAGE_OUT}/${src}/" "${dest}/" --recursive >/dev/null
+    fi
+  done
+  upload_if_exists "${IMAGE_OUT}/governance-summary.json" "${IMG_EVIDENCE}/traceability/images/${IMG_SEGMENT}/governance-summary.json"
+  printf '{"platform":"%s","timestamp_utc":"%s","scan_execution_id":"%s","input_type":"%s","input_object":"s3://%s/%s","exit_code":%d}\n' \
+    "${TARGET_PLATFORM}" "${TS}" "${RUN_ID}" "${INPUT_TYPE}" "${INPUT_BUCKET}" "${INPUT_OBJECT_KEY}" "${IMAGE_SCAN_EXIT}" > "${RUN_DIR}/run-metadata.json"
+  aws s3 cp "${RUN_DIR}/run-metadata.json" "${IMG_EVIDENCE}/traceability/images/${IMG_SEGMENT}/run-metadata.json" >/dev/null
+  write_state "completed"
+  aws s3 cp "${RUN_DIR}/stage-state.json" "${CHECKPOINT_PREFIX}/latest/stage-state.json" >/dev/null
+  if [[ "${IMAGE_SCAN_EXIT}" -ne 0 ]]; then
+    echo "Image conda scan finished with exit ${IMAGE_SCAN_EXIT} (2 invalid request, 3 governance gate, 5 incomplete coverage, 6 tool failure)" >&2
+  fi
+  exit "${IMAGE_SCAN_EXIT}"
+fi
+
 REQUIREMENTS_ONLY_SCAN="false"
 if [[ "${INPUT_TYPE}" == "requirements-lock" || "${INPUT_TYPE}" == "requested-packages" ]]; then
   REQUIREMENTS_ONLY_SCAN="true"
