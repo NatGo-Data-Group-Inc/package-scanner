@@ -81,7 +81,7 @@ archives.
 ## Source checksums
 
 Public sources often publish checksums beside the data. Include those files in
-the submission (Kym's `wget -A '*.md5'` commands already download them) and the
+the submission (the requesting team's `wget -A '*.md5'` commands already download them) and the
 scanner verifies every file they name. Recognised: `x.md5` / `x.sha256` /
 `x.sha512` beside `x`; folder lists named `md5checksums.txt` (NCBI genomes),
 `MD5SUMS`, `SHA256SUMS` and similar; GNU (`hash  name`) and BSD
@@ -165,8 +165,9 @@ scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 20
   pass). The evidence set itself is approved.
 - `.LIB` and gzipped legacy Excel (`.xls.gz`) from the biobank format list are
   not yet handled specifically.
-- The final approved source list (Kym is rewriting the download commands);
-  VFDB sits behind an anti-bot firewall and cannot be fetched automatically.
+- The final approved source list: the revised list (28 sources) is pending Cyber
+  approval; GenBank is still to come. VFDB sits behind an anti-bot firewall and
+  cannot be fetched automatically.
 - A schedule for monthly loads (today they are started by hand), and the
   worker scaling itself down when a load ends without anyone waiting on it.
 - NCBI GenBank genomes: a recursive listing of genomes/all/GCA is millions of
