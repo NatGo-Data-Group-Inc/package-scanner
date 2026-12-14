@@ -200,6 +200,21 @@ class SourceList(unittest.TestCase):
         for fragment in ("lowercase", "not an http(s) URL", "exactly one url", "duplicate id", "type must be", "dest"):
             self.assertIn(fragment, message)
 
+    def test_long_source_list_text_is_parsed_not_treated_as_a_path(self):
+        # Over Linux PATH_MAX (4096): Path(text).exists() raised "File name too long" in the worker.
+        many = {"sources": [{"id": f"src-{i:03d}", "type": "file", "url": f"https://example.org/data/{i}/file.fa.gz",
+                             "dest": f"group/src_{i:03d}"} for i in range(120)]}
+        text = json.dumps(many, indent=1)
+        self.assertGreater(len(text), 4096)
+        self.assertEqual(len(fetch.load_sources(text)), 120)
+
+    def test_source_list_is_read_from_a_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sources.json"
+            path.write_text(json.dumps({"sources": [{"id": "a", "type": "file", "url": "https://example.org/a.fa"}]}))
+            self.assertEqual([s.id for s in fetch.load_sources(path)], ["a"])
+            self.assertEqual([s.id for s in fetch.load_sources(str(path))], ["a"])
+
     def test_index_parsing_keeps_only_entries_under_the_listing(self):
         entries = fetch.parse_index(INDEX.format(date="2026-12-08 13:31", size="77M"), "https://ftp.example/pub/taxonomy/")
         names = {(n, d) for n, d, _, _ in entries}

@@ -93,10 +93,20 @@ class Fetched:
     headers: dict
 
 
+def _source_text(path_or_text: str | Path) -> str:
+    """JSON text is used as is; anything else is read as a path.
+
+    Checking a long JSON string with Path.exists() raises "File name too long"
+    on Linux (over PATH_MAX), so text that looks like JSON is never treated as a path.
+    """
+    if isinstance(path_or_text, str) and path_or_text.lstrip().startswith("{"):
+        return path_or_text
+    return Path(path_or_text).read_text(encoding="utf-8")
+
+
 def load_sources(path_or_text: str | Path) -> list[Source]:
     """Read and validate a source list. Raises ValueError with every problem found."""
-    text = Path(path_or_text).read_text(encoding="utf-8") if Path(str(path_or_text)).exists() else str(path_or_text)
-    data = json.loads(text)
+    data = json.loads(_source_text(path_or_text))
     problems, out, seen = [], [], set()
     for i, raw in enumerate(data.get("sources") or []):
         sid = raw.get("id") or f"#{i}"
