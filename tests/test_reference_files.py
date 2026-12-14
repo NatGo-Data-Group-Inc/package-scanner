@@ -139,6 +139,22 @@ class SafeUnpacking(unittest.TestCase):
                 self.assertIsNone(extract.safe_member_path(bad))
         self.assertEqual(str(extract.safe_member_path("./a/b.csv")), "a/b.csv")
 
+    def test_root_directory_entry_is_not_traversal(self):
+        # CARD's latest/data tarball starts with a "." directory entry; it was flagged ARCHIVE_TRAVERSAL.
+        src = self.tmp / "src"
+        src.mkdir()
+        (src / "aro_categories.tsv").write_text("a\tb\n")
+        archive = self.tmp / "card.tar.bz2"
+        with tarfile.open(archive, "w:bz2") as tar:
+            tar.add(src, arcname=".")
+        result = extract.extract_tar(archive, self.tmp / "out", extract.Budget(extract.Limits()), extract.Limits())
+        self.assertEqual([i.code for i in result.issues], [])
+        self.assertTrue((self.tmp / "out" / "aro_categories.tsv").exists())
+        for name in (".", "./", ".\\"):
+            self.assertTrue(extract.is_archive_root(name), name)
+        for name in ("/", "../", "a/"):
+            self.assertFalse(extract.is_archive_root(name), name)
+
     def test_zip_bomb_stops_at_the_ratio_limit(self):
         bomb = self.tmp / "bomb.zip"
         bomb.write_bytes(zip_bytes({"zeros.bin": b"\x00" * (8 * 1024 * 1024)}))
