@@ -71,6 +71,12 @@ def safe_member_path(name: str) -> PurePosixPath | None:
     return PurePosixPath(*parts)
 
 
+def is_archive_root(name: str) -> bool:
+    """True for a relative entry naming the archive's own top folder ("." or "./"), which tar often writes first."""
+    name = name.replace("\\", "/")
+    return not name.startswith("/") and all(p in ("", ".") for p in name.split("/"))
+
+
 def _copy_limited(src, dest: Path, budget: Budget, packed_size: int, limits: Limits) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     written = 0
@@ -114,6 +120,8 @@ def _extract_tar(archive: Path, target: Path, budget: Budget, limits: Limits, op
                 if index >= limits.max_members:
                     result.issues.append(ExtractIssue("ARCHIVE_LIMIT", member.name, f"more than {limits.max_members} members; rest not unpacked"))
                     break
+                if member.isdir() and is_archive_root(member.name):
+                    continue
                 rel = safe_member_path(member.name)
                 if rel is None:
                     result.issues.append(ExtractIssue("ARCHIVE_TRAVERSAL", member.name, "path is absolute or escapes the archive"))
@@ -151,6 +159,8 @@ def extract_zip(archive: Path, target: Path, budget: Budget, limits: Limits) -> 
                 if index >= limits.max_members:
                     result.issues.append(ExtractIssue("ARCHIVE_LIMIT", info.filename, f"more than {limits.max_members} members; rest not unpacked"))
                     break
+                if info.is_dir() and is_archive_root(info.filename):
+                    continue
                 rel = safe_member_path(info.filename)
                 if rel is None:
                     result.issues.append(ExtractIssue("ARCHIVE_TRAVERSAL", info.filename, "path is absolute or escapes the archive"))
