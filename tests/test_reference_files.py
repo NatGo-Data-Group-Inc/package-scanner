@@ -7,6 +7,7 @@ import os
 import pickle
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -33,6 +34,8 @@ paths = [root] if os.path.isfile(root) else [os.path.join(d, f) for d, _, fs in 
 hit = False
 for p in paths:
     data = open(p, "rb").read()
+    if os.environ.get("FAKE_CLAM_LIMIT") and len(data) > int(os.environ["FAKE_CLAM_LIMIT"]):
+        print(p + ": Heuristics.Limits.Exceeded.MaxFileSize FOUND"); hit = True; continue
     if b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE" in data:
         print(p + ": Eicar-Test-Signature FOUND"); hit = True
     elif b"PRETEND-TOO-BIG" in data:
@@ -201,7 +204,7 @@ class FullScan(unittest.TestCase):
             "links.xlsx": {"OFFICE_EXTERNAL_LINK"},
             "report.pdf": {"PDF_ACTIVE_CONTENT"},
             "program.csv": {"EXECUTABLE", "TYPE_MISMATCH"},
-            "model.pkl": {"PICKLE"},
+            "model.pkl": {"PICKLE_DATA_ONLY"},
             "eicar.txt": {"MALWARE_DETECTED"},
             "blob.bin": {"TYPE_NOT_ALLOWED"},
             "evil.tar": {"ARCHIVE_TRAVERSAL", "ARCHIVE_LINK"},
@@ -406,6 +409,191 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(missing.returncode, 2)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class EveryByteIsScanned(unittest.TestCase):
+    """Files over ClamAV's size limit are scanned in pieces or by their contents, never waved through."""
+
+    EICAR = b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE"
+    LIMIT = 2000
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="refbig-"))
+        self.sub = self.tmp / "sub"
+        self.sub.mkdir()
+        fake = self.tmp / "clamscan"
+        fake.write_text(FAKE_CLAMSCAN)
+        fake.chmod(0o755)
+        self.malware = checks.MalwareScanner(binary=str(fake), version="test", piece_bytes=1500, piece_overlap=100)
+        os.environ["FAKE_CLAM_LIMIT"] = str(self.LIMIT)
+
+    def tearDown(self):
+        os.environ.pop("FAKE_CLAM_LIMIT", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def scan(self):
+        out = self.tmp / "out"
+        summary = scan_submission(self.sub, out, malware=self.malware)
+        with open(out / "coverage.csv") as f:
+            coverage = {r["path"]: r for r in csv.DictReader(f)}
+        with open(out / "findings.csv") as f:
+            codes = {}
+            for row in csv.DictReader(f):
+                codes.setdefault(row["path"], set()).add(row["code"])
+        return summary, coverage, codes
+
+    @staticmethod
+    def noise(size: int) -> bytes:
+        """DNA that does not compress below the limit."""
+        import random
+        rng = random.Random(1)
+        return b">s\n" + bytes(rng.choice(b"ACGT") for _ in range(size))
+
+    def test_big_data_file_passes_in_pieces(self):
+        (self.sub / "big.fa").write_bytes(self.noise(5000))
+        summary, coverage, _ = self.scan()
+        self.assertEqual(coverage["big.fa"]["verdict"], "PASS")
+        self.assertIn("malware-pieces(4)", coverage["big.fa"]["checks_run"])
+        self.assertEqual(summary["malware_scan"], {"scanned_whole": 0, "scanned_in_pieces": 1,
+                                                   "scanned_by_contents_and_pieces": 0, "not_scanned": 0})
+
+    def test_pieces_cover_every_byte_once_plus_overlap(self):
+        for size in (1499, 1500, 1501, 2900, 2901, 4300):
+            with self.subTest(size=size):
+                pieces, signature, problem = self.malware.scan_in_pieces(io.BytesIO(b"x" * size), self.tmp)
+                self.assertEqual((signature, problem), (None, None))
+                self.assertEqual(pieces, 1 if size <= 1500 else 1 + -(-(size - 1500) // 1400))
+
+    def test_marker_across_a_cut_or_at_the_end_is_found(self):
+        for at in (1500 - 10, 2900 - 5, 5000 - len(self.EICAR)):
+            with self.subTest(at=at):
+                data = bytearray(b"x" * 5000)
+                data[at:at + len(self.EICAR)] = self.EICAR
+                (self.sub / "big.txt").write_bytes(bytes(data))
+                _, coverage, codes = self.scan()
+                self.assertIn("MALWARE_DETECTED", codes["big.txt"])
+                self.assertEqual(coverage["big.txt"]["verdict"], "FAIL")
+
+    def test_gzipped_sequence_is_scanned_unpacked_too(self):
+        data = self.noise(12000)
+        (self.sub / "ok.fa.gz").write_bytes(gzip.compress(data))
+        (self.sub / "bad.fa.gz").write_bytes(gzip.compress(data + self.EICAR))
+        _, coverage, codes = self.scan()
+        self.assertEqual(coverage["ok.fa.gz"]["verdict"], "PASS")
+        self.assertIn("malware-unpacked-pieces", coverage["ok.fa.gz"]["checks_run"])
+        self.assertIn("MALWARE_DETECTED", codes["bad.fa.gz"])
+
+    def test_archive_is_judged_by_its_contents(self):
+        (self.sub / "ok.tar.gz").write_bytes(tar_gz_bytes({"a.fa": self.noise(12000), "b.fa": self.noise(1000)}))
+        summary, coverage, _ = self.scan()
+        self.assertEqual(coverage["ok.tar.gz"]["verdict"], "PASS")
+        self.assertIn("malware-contents+pieces", coverage["ok.tar.gz"]["checks_run"])
+        self.assertEqual(summary["malware_scan"]["not_scanned"], 0)
+
+    def test_archive_with_infected_unscanned_or_refused_contents_is_held(self):
+        filler = self.noise(9000)
+        pdf = b"%PDF-1.4\n" + filler
+        (self.sub / "infected.tar.gz").write_bytes(tar_gz_bytes({"a.fa": filler, "b.txt": self.EICAR}))
+        (self.sub / "unscanned.tar.gz").write_bytes(tar_gz_bytes({"a.pdf": pdf}))
+        (self.sub / "refused.tar.gz").write_bytes(tar_gz_bytes({"a.fa": filler, "../up.txt": b"x"}))
+        _, coverage, codes = self.scan()
+        self.assertIn("MALWARE_DETECTED", codes["infected.tar.gz"])
+        self.assertEqual(coverage["infected.tar.gz"]["verdict"], "FAIL")
+        for name in ("unscanned.tar.gz", "refused.tar.gz"):
+            self.assertIn("MALWARE_NOT_SCANNED", codes[name])
+            self.assertNotEqual(coverage[name]["verdict"], "PASS")
+
+    def test_types_that_need_whole_file_parsing_are_not_pieced(self):
+        (self.sub / "big.pdf").write_bytes(b"%PDF-1.4\n" + self.noise(5000))
+        (self.sub / "big.zst").write_bytes(b"(\xb5/\xfd" + self.noise(5000))
+        summary, _, codes = self.scan()
+        self.assertIn("MALWARE_NOT_SCANNED", codes["big.pdf"])
+        self.assertIn("MALWARE_NOT_SCANNED", codes["big.zst"])
+        self.assertEqual(summary["malware_scan"]["not_scanned"], 2)
+
+    def test_encrypted_is_still_not_scanned(self):
+        script = Path(self.malware.binary)
+        script.write_text(FAKE_CLAMSCAN.replace("Heuristics.Limits.Exceeded.MaxFileSize", "Heuristics.Encrypted.Zip"))
+        (self.sub / "big.fa").write_bytes(self.noise(5000))
+        _, _, codes = self.scan()
+        self.assertIn("MALWARE_NOT_SCANNED", codes["big.fa"])
+
+
+class DatabaseFormats(unittest.TestCase):
+    """Database files pass only when their internal numbers agree with the file."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="reffmt-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def check(self, name: str, data: bytes, kind: str):
+        path = self.tmp / name
+        path.write_bytes(data)
+        self.assertEqual(identify(path).kind, kind)
+        self.assertIsNone(extension_mismatch(path, identify(path)))
+        padded = self.tmp / f"padded-{name}"
+        padded.write_bytes(data + ELF)                     # anything appended must break the match
+        self.assertEqual(identify(padded).kind, "unknown")
+
+    def test_kraken2(self):
+        self.check("taxo.k2d", b"K2TAXDAT" + struct.pack("<3Q", 2, 10, 6) + bytes(2 * 56 + 16), "kraken2")
+        self.check("hash.k2d", struct.pack("<4Q", 100, 40, 15, 17) + bytes(400), "kraken2")
+
+    def test_blast_lookup_strings(self):
+        strings = b"\x03abc\x02de\x04fghi"
+        self.check("db.pos", struct.pack("<3Q", 2, 4, 7) + strings, "blastdb")
+
+
+class PickleInspection(unittest.TestCase):
+    """A pickle's references are read from its instructions, never by loading it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="refpkl-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def finding(self, data: bytes):
+        path = self.tmp / "x.pkl"
+        path.write_bytes(data)
+        result = checks.CheckResult()
+        checks.check_code(identify(path), result, path)
+        self.assertEqual(len(result.findings), 1)
+        return result.findings[0]
+
+    def test_plain_data(self):
+        from collections import OrderedDict
+        for protocol in (2, 3, 4, 5):
+            with self.subTest(protocol=protocol):
+                found = self.finding(pickle.dumps([OrderedDict(a=1), OrderedDict(b="x")], protocol=protocol))
+                self.assertEqual(found.code, "PICKLE_DATA_ONLY")
+
+    def test_a_command_is_named_and_blocked(self):
+        class Evil:
+            def __reduce__(self):
+                return os.system, ("echo never run",)
+        for protocol in (2, 4):
+            found = self.finding(pickle.dumps(Evil(), protocol=protocol))
+            self.assertEqual(found.code, "PICKLE")
+            self.assertIn("system", found.detail)
+
+    def test_tricks_are_blocked(self):
+        def text(s):
+            return b"\x8c" + bytes([len(s)]) + s
+        evil = b"\x80\x04" + text(b"os") + text(b"system") + b"\x93."
+        decoy = text(b"numpy") + text(b"dtype")
+        tricks = {
+            "decoy names pushed then removed": b"\x80\x04" + text(b"os") + text(b"system") + decoy + b"00\x93.",
+            "second pickle after the first": pickle.dumps({"a": 1}, protocol=4) + evil,
+            "extension registry": b"\x80\x02\x82\x01.",
+            "outside object": b"\x80\x02K\x01Q.",
+            "broken off": pickle.dumps(list(range(50)), protocol=4)[:-10],
+        }
+        for name, data in tricks.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.finding(data).code, "PICKLE")
 
 
 if __name__ == "__main__":

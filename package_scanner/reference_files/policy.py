@@ -19,6 +19,7 @@ DEFAULT_ACTIONS = {
     "MALWARE_DETECTED": "block",
     "EXECUTABLE": "block",
     "PICKLE": "block",
+    "PICKLE_DATA_ONLY": "review",
     "OFFICE_MACROS": "block",
     "ARCHIVE_TRAVERSAL": "block",
     "ARCHIVE_LIMIT": "block",
@@ -47,6 +48,7 @@ DEFAULT_ACTIONS = {
 
 DEFAULT_ALLOWED_KINDS = sorted({
     "text", "csv", "tsv", "json", "fasta", "fastq", "vcf", "bam", "cram", "hdf5", "parquet", "sqlite",
+    "kraken2", "diamond", "blastdb", "lmdb",      # only when their internal structure checks out (formats.py)
     "pdf", "xlsx", "docx", "pptx", "png", "jpeg", "gif", "tiff", "empty",
 })
 

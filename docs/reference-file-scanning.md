@@ -35,7 +35,10 @@ archives.
 3. **Identification by content**, never by extension: about 40 signatures
    covering archives, OOXML and legacy Office, PDF, ELF/PE/Mach-O executables,
    scripts, Python pickle and PyTorch checkpoints, FASTA, FASTQ, VCF, BAM (also
-   inside BGZF), CRAM, HDF5, Parquet, SQLite, images, HTML, JSON and CSV/TSV. A
+   inside BGZF), CRAM, HDF5, Parquet, SQLite, images, HTML, JSON and CSV/TSV.
+   Kraken2, DIAMOND, BLAST and LMDB database files are recognised only when the
+   counts and offsets inside them agree with the size of the file or its
+   companion files (`formats.py`); anything else stays `unknown`. A
    known extension on different content is a `TYPE_MISMATCH`. This catches the
    most common bad download: a server returning an error or maintenance web
    page that gets saved under the data file's name (seen on two real sources in
@@ -45,8 +48,8 @@ archives.
 
 | Check | Applies to | Finding codes |
 |---|---|---|
-| Malware (ClamAV, one pass over everything unpacked) | all files | `MALWARE_DETECTED`; `MALWARE_NOT_SCANNED` when ClamAV is missing or a file exceeds its limits |
-| Code-bearing types | executables, scripts, pickle, PyTorch checkpoints | `EXECUTABLE`, `SCRIPT`, `PICKLE` |
+| Malware (ClamAV, one pass over everything unpacked, then in pieces for anything over its limits) | all files | `MALWARE_DETECTED`; `MALWARE_NOT_SCANNED` when ClamAV is missing or any part of a file could not be scanned |
+| Code-bearing types | executables, scripts, pickle, PyTorch checkpoints | `EXECUTABLE`, `SCRIPT`, `PICKLE`, `PICKLE_DATA_ONLY` |
 | Office (OOXML) | xlsx/xlsm, docx, pptx | `OFFICE_MACROS`, `OFFICE_EXTERNAL_LINK`, `OFFICE_EMBEDDED_OBJECT`, `OFFICE_REMOTE_TEMPLATE`, `OFFICE_DDE` |
 | Office (legacy) | xls, doc, ppt (needs `oletools`) | `OFFICE_MACROS`; `LEGACY_OFFICE_UNCHECKED` without oletools |
 | PDF active content | pdf | `PDF_ACTIVE_CONTENT` (JavaScript, OpenAction, Launch, EmbeddedFile ...), `PDF_ENCRYPTED` |
@@ -76,7 +79,7 @@ archives.
 | `findings.csv` | Every finding with its policy action |
 | `coverage.csv` | Every file: verdict, checks run, checks not run and why |
 | `source-verification.csv` | Every submitted file: `MATCH`, `MISMATCH` or `NO_PUBLISHED_CHECKSUM` against the checksum its source published, the algorithm, both digests and which checksum file listed it |
-| `summary.json` | Verdict, counts by verdict, code and kind, files not fully checked, source-verification counts, malware scanner version, the policy used |
+| `summary.json` | Verdict, counts by verdict, code and kind, files not fully checked, how many files were malware-scanned whole, in pieces, by their contents, or not at all, source-verification counts, malware scanner version, the policy used |
 
 ## Source checksums
 
@@ -90,8 +93,8 @@ downloaded is normal (NCBI lists every file in an assembly folder); those are
 counted as `listed_but_not_submitted`, not flagged. Files with no published
 checksum are reported as such; whether that needs review is a policy choice.
 
-Nothing passes silently: a missing scanner, a file too large for ClamAV, an
-unreadable file or an unrecognised type all appear as findings and in
+Nothing passes silently: a missing scanner, a file that could not be fully
+malware-scanned, an unreadable file or an unrecognised type all appear as findings and in
 `coverage.csv`.
 
 ## Large files
@@ -99,8 +102,29 @@ unreadable file or an unrecognised type all appear as findings and in
 Every step streams in 8 MB chunks; a 2 GB CSV peaked at 61 MB of memory.
 Throughput was about 23 MB/s on a laptop, dominated by the formula and secrets
 checks, so a 10 GB file takes minutes and a 170 GB file about two hours.
-ClamAV cannot scan files above roughly 4 GB; such files are reported as
-`MALWARE_NOT_SCANNED`, and how to treat them is a policy decision for Cyber.
+
+ClamAV cannot scan more than 2 GiB of any one file, whatever its settings say.
+No file passes without a malware scan, so a file over ClamAV's size or time
+limits gets a second pass, recorded in `coverage.csv`:
+
+| Over-limit file | How it is scanned | Recorded as |
+|---|---|---|
+| Data file | In 1.9 GB pieces, each repeating the last 16 MB of the one before, so nothing can hide across a cut | `malware-pieces(N)` |
+| Gzipped sequence data | The compressed file in pieces, then everything it unpacks to in pieces | also `malware-unpacked-pieces(N)` |
+| Archive | Every file inside is scanned on its own, and the archive's own bytes in pieces. Only if it unpacked completely and everything inside was scanned | `malware-contents+pieces(N)` |
+| Office, PDF, programs, pickle, 7z/RAR/zstd, encrypted | Not scanned in pieces, because ClamAV has to read these whole or they cannot be opened | held as `MALWARE_NOT_SCANNED` |
+
+One limit of scanning in pieces: a signature that depends on the whole file (a
+hash of it, or a position measured from its end) cannot match a piece. Pieces
+are used only for data files, where such signatures do not apply in practice.
+
+## Python pickle files
+
+Loading a pickle can run code, so it is never loaded. The scanner reads the
+pickle's instructions and lists every class or function it refers to.
+`PICKLE_DATA_ONLY` (review) means only plain data types such as numpy arrays and
+dictionaries; `PICKLE` (blocks) means anything else, or a reference that cannot
+be read for certain. Both list the references in `findings.csv`.
 
 ## Approved-source loads (AWS)
 
@@ -173,8 +197,8 @@ scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 20
 - NCBI GenBank genomes: a recursive listing of genomes/all/GCA is millions of
   folders; enumerating from assembly_summary_genbank.txt would be faster.
 - Parallel scanning: the scanner is single-threaded (tens of MB/s on text).
-- Files over ClamAV's ~4 GB limit: proposal for Cyber is published-checksum
-  match plus format validation for genomic data.
+- Cyber's view on scanning in pieces, and on `PICKLE_DATA_ONLY` files.
+- Database formats not yet recognised: bowtie2 indexes, GTDB sketches.
 - ClamAV and `oletools` in the scan image; offline signature database updates
   for the MIP.
 - Wiring into the pipeline: its own container image and ECS task with large

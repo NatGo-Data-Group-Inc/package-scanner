@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import json
 import tempfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -26,7 +27,7 @@ from . import checks, extract, sources
 from .identify import FileType, extension_mismatch, identify
 from .policy import Policy, verdict_for
 
-TOOL_VERSION = "0.2"
+TOOL_VERSION = "0.3"
 SPLITTABLE = {"zip", "tar", "gzip", "bzip2", "xz", "compress"}
 
 
@@ -119,7 +120,7 @@ class Scanner:
     def check_file(self, real: Path, record: FileRecord, ft: FileType) -> None:
         result = checks.CheckResult()
         if ft.family == "code":
-            checks.check_code(ft, result)
+            checks.check_code(ft, result, real)
         elif ft.kind in {"xlsx", "docx", "pptx", "ooxml"}:
             checks.check_ooxml(real, result)
         elif ft.kind == "ole2":
@@ -139,6 +140,10 @@ class Scanner:
 
     # -- malware pass over everything on disk ------------------------------------
     def malware_pass(self, roots: list[Path]) -> None:
+        """One ClamAV pass over everything, then every file it could not take whole.
+
+        Over its size or time limits, a data file is scanned in overlapping pieces. An archive passes
+        only if it was fully unpacked, everything inside was scanned, and its own bytes were scanned in pieces."""
         by_real = {str(p.resolve()): d for d, p in self.on_disk.items()}
         records = {r.path: r for r in self.records}
         infected, limited, error = {}, {}, None
@@ -157,12 +162,55 @@ class Scanner:
             display = by_real.get(str(Path(path).resolve()))
             if display:
                 records[display].findings.append(checks.Finding("MALWARE_DETECTED", f"ClamAV: {signature}"))
+        over = {}
         for path, signature in limited.items():
             display = by_real.get(str(Path(path).resolve()))
             if display:
-                records[display].ran.remove("malware")
-                records[display].skipped["malware"] = f"not fully scanned ({signature})"
-                records[display].findings.append(checks.Finding("MALWARE_NOT_SCANNED", f"ClamAV could not fully scan: {signature}"))
+                over[display] = signature
+        for display in sorted(over, key=lambda d: d.count("!/"), reverse=True):      # contents before their archive
+            self.scan_over_limit(records[display], over[display])
+
+    def scan_over_limit(self, record: FileRecord, signature: str) -> None:
+        record.ran.remove("malware")
+        real = self.on_disk[record.path]
+        whole = lambda: open(real, "rb")  # noqa: E731
+        gzipped = record.file_type.detail.startswith("gzip")
+        if "unpack" in record.ran and signature.startswith("Heuristics.Limits.Exceeded"):
+            inside = [r for r in self.records if r.path.startswith(record.path + "!/")]
+            infected = [r.path for r in inside if any(f.code == "MALWARE_DETECTED" for f in r.findings)]
+            if infected:
+                record.findings.append(checks.Finding("MALWARE_DETECTED", f"{len(infected)} infected file(s) inside", infected[0]))
+            if any(f.code.startswith("ARCHIVE_") for r in [record, *inside] for f in r.findings):
+                problem = f"{signature}; archive not fully unpacked"
+            elif not inside or any("malware" in r.skipped for r in inside):
+                problem = f"{signature}; contents not fully scanned"
+            else:
+                problem = self.run_pieces(record, whole, "malware-contents+pieces", unpack=False)
+        elif signature not in checks.SIZE_LIMITS:
+            problem = signature
+        elif record.file_type.family in {"archive", "compressed"}:
+            problem = f"{signature}; contents not unpacked"
+        elif record.file_type.family in {"office", "pdf", "code"}:
+            problem = f"{signature}; this type must be scanned whole"
+        else:
+            problem = self.run_pieces(record, whole, "malware-pieces", unpack=not gzipped)
+            if not problem and gzipped:                                              # and what it unpacks to
+                problem = self.run_pieces(record, lambda: gzip.open(real, "rb"), "malware-unpacked-pieces")
+        if problem:
+            record.skipped["malware"] = f"not fully scanned ({problem})"
+            record.findings.append(checks.Finding("MALWARE_NOT_SCANNED", f"ClamAV could not fully scan: {problem}"))
+
+    def run_pieces(self, record: FileRecord, opener, label: str, unpack: bool = True) -> str | None:
+        try:
+            with opener() as stream:
+                pieces, signature, problem = self.malware.scan_in_pieces(stream, self.workdir, unpack)
+        except (OSError, EOFError, zlib.error) as error:
+            return f"could not be read in pieces: {error}"
+        if signature:
+            record.findings.append(checks.Finding("MALWARE_DETECTED", f"ClamAV: {signature}", f"in piece {pieces}"))
+        if not problem:
+            record.ran.append(f"{label}({pieces})")
+        return problem
 
 
 def scan_submission(source: Path, out_dir: Path, policy: Policy | None = None,
@@ -281,6 +329,15 @@ def write_reports(scanner: Scanner, out_dir: Path, source: Path, policy: Policy,
     for r in records:
         by_kind[r.file_type.kind] = by_kind.get(r.file_type.kind, 0) + 1
     not_fully_checked = sorted({r.path for r in records if r.skipped})
+    def scanned(label: str) -> int:
+        return sum("malware" not in r.skipped and any(x.startswith(label) for x in r.ran) for r in records)
+
+    malware_scan = {
+        "scanned_whole": sum("malware" in r.ran for r in records),
+        "scanned_in_pieces": scanned("malware-pieces"),
+        "scanned_by_contents_and_pieces": scanned("malware-contents+pieces"),
+        "not_scanned": sum("malware" in r.skipped for r in records),
+    }
     summary = {
         "tool": "reference-file-scanner", "tool_version": TOOL_VERSION,
         "source": str(source),
@@ -290,6 +347,7 @@ def write_reports(scanner: Scanner, out_dir: Path, source: Path, policy: Policy,
         "counts": counts, "files_by_verdict": by_verdict, "findings_by_code": dict(sorted(by_code.items())),
         "files_by_kind": dict(sorted(by_kind.items())),
         "coverage": {"files_not_fully_checked": len(not_fully_checked), "examples": not_fully_checked[:20]},
+        "malware_scan": malware_scan,
         "source_verification": {"by_status": dict(sorted(by_status.items())),
                                 "listed_but_not_submitted": len(verification["listed_not_submitted"])},
         "malware_scanner": malware.version or ("not installed" if not malware.binary else "clamscan"),

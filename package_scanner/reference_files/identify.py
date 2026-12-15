@@ -15,6 +15,8 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import formats
+
 HEAD_BYTES = 64 * 1024
 
 
@@ -33,6 +35,7 @@ EXPECTED_EXTENSIONS = {
     "sqlite": {".sqlite", ".db", ".sqlite3"}, "pdf": {".pdf"},
     "xlsx": {".xlsx", ".xlsm"}, "docx": {".docx", ".docm"}, "pptx": {".pptx", ".pptm"}, "ole2": {".xls", ".doc", ".ppt", ".msi"},
     "zip": {".zip"}, "tar": {".tar"}, "gzip": {".gz", ".tgz", ".bgz"}, "compress": {".z", ".taz"}, "bzip2": {".bz2", ".tbz2"}, "xz": {".xz", ".txz"},
+    "pickle": {".pkl", ".pickle"}, "kraken2": {".k2d"}, "diamond": {".dmnd"},
     "png": {".png"}, "jpeg": {".jpg", ".jpeg"}, "gif": {".gif"}, "tiff": {".tif", ".tiff"},
 }
 EXTENSION_KINDS = {ext: kind for kind, exts in EXPECTED_EXTENSIONS.items() for ext in exts}
@@ -239,6 +242,9 @@ def identify(path: Path) -> FileType:
     text = _text_kind(head, path)
     if text:
         return FileType(text[0], text[1])
+    database = formats.recognise(path, head)
+    if database:
+        return FileType(database[0], "data", database[1])
     return FileType("unknown", "unknown")
 
 
@@ -251,7 +257,8 @@ def extension_mismatch(path: Path, file_type: FileType) -> str | None:
     if expected is None or expected == file_type.kind:
         return None
     compatible = {("csv", "text"), ("tsv", "text"), ("text", "csv"), ("text", "tsv"), ("text", "json"), ("json", "text"),
-                  ("xlsx", "ooxml"), ("gzip", "tar"), ("bzip2", "tar"), ("xz", "tar"), ("compress", "tar"), ("text", "script")}
+                  ("xlsx", "ooxml"), ("gzip", "tar"), ("bzip2", "tar"), ("xz", "tar"), ("compress", "tar"), ("text", "script"),
+                  ("pickle", "bzip2"), ("pickle", "gzip")}        # compressed pickles are unpacked and checked inside
     if (expected, file_type.kind) in compatible:
         return None
     return f"extension {ext} suggests {expected}, content is {file_type.kind}"

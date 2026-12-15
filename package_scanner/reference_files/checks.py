@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import csv
 import io
+import pickletools
 import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,12 +37,95 @@ class CheckResult:
 
 # ---------------------------------------------------------------- code-bearing types
 
-def check_code(ft: FileType, result: CheckResult) -> None:
+# What a pickle of plain numbers, arrays and collections refers to. Everything else is treated as code.
+PICKLE_DATA_REFERENCES = {
+    "collections OrderedDict", "collections defaultdict", "_codecs encode",
+    "builtins set", "builtins frozenset", "builtins list", "builtins dict", "builtins tuple", "builtins int",
+    "builtins float", "builtins str", "builtins bytes", "builtins bytearray", "builtins complex",
+    "datetime datetime", "datetime date", "datetime timedelta",
+    "numpy dtype", "numpy ndarray",
+    "numpy.core.multiarray scalar", "numpy.core.multiarray _reconstruct",
+    "numpy._core.multiarray scalar", "numpy._core.multiarray _reconstruct",
+}
+PICKLE_REFERENCES_LISTED = 50
+
+
+def pickle_references(path: Path) -> tuple[set[str], list[str]]:
+    """Every class or function a pickle would load, read from its instructions without running them.
+
+    Returns (references, problems). A reference whose name cannot be read for certain is a
+    problem, never ignored: only a name pushed by the two instructions right before the
+    reference counts, so a pickle cannot show one name and load another.
+    """
+    references: set[str] = set()
+    problems: list[str] = []
+    with open(path, "rb") as handle:
+        while True:
+            start = handle.tell()
+            if not handle.read(1):
+                break
+            handle.seek(start)
+            memo: dict[int, str | None] = {}
+            recent: list[str | None] = []          # what the latest instructions pushed; None = not a plain string
+            try:
+                for op, arg, _pos in pickletools.genops(handle):
+                    name = op.name
+                    if name in {"PROTO", "FRAME"}:
+                        continue
+                    if name == "MEMOIZE":
+                        memo[len(memo)] = recent[-1] if recent else None
+                        continue
+                    if name in {"PUT", "BINPUT", "LONG_BINPUT"}:
+                        memo[arg] = recent[-1] if recent else None
+                        continue
+                    pushed = None
+                    if name in {"GLOBAL", "INST"}:
+                        references.add(arg)
+                    elif name == "STACK_GLOBAL":
+                        if len(recent) == 2 and None not in recent:
+                            references.add(" ".join(recent))
+                        else:
+                            problems.append("a reference whose name is built at load time")
+                    elif name in {"EXT1", "EXT2", "EXT4"}:
+                        problems.append("a reference through the extension registry")
+                    elif name in {"PERSID", "BINPERSID"}:
+                        problems.append("a reference to an outside object")
+                    elif name in {"SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE"}:
+                        pushed = arg
+                    elif name in {"GET", "BINGET", "LONG_BINGET"}:
+                        pushed = memo.get(arg)
+                    recent = (recent + [pushed])[-2:]
+                    if len(problems) >= PICKLE_REFERENCES_LISTED or len(references) >= 10_000:
+                        return references, problems
+            except Exception as error:             # pickletools raises many types on malformed input
+                problems.append(f"instructions could not be read ({type(error).__name__})")
+                break
+    return references, problems
+
+
+def check_pickle(path: Path, ft: FileType, result: CheckResult) -> None:
+    """Pickles can run code when loaded. Report exactly what this one would load."""
+    result.ran.append("pickle-contents")
+    references, problems = pickle_references(path)
+    outside = sorted(references - PICKLE_DATA_REFERENCES)
+    if outside or problems:
+        listed = outside[:PICKLE_REFERENCES_LISTED] + sorted(set(problems))
+        result.findings.append(Finding("PICKLE", f"serialized Python objects that can run code when loaded ({ft.detail})",
+                                       "refers to: " + "; ".join(listed)))
+    else:
+        used = ", ".join(r.replace(" ", ".") for r in sorted(references)) or "nothing"
+        result.findings.append(Finding("PICKLE_DATA_ONLY", f"{ft.detail}; inspected without loading it: plain data only",
+                                       f"refers to: {used}"))
+
+
+def check_code(ft: FileType, result: CheckResult, path: Path | None = None) -> None:
     result.ran.append("code-type")
     if ft.kind == "executable":
         result.findings.append(Finding("EXECUTABLE", f"executable program ({ft.detail})"))
     elif ft.kind == "script":
         result.findings.append(Finding("SCRIPT", "script with an interpreter line (#!)"))
+    elif ft.kind == "pickle" and path is not None:
+        check_pickle(path, ft, result)
     elif ft.kind in {"pickle", "pytorch-model"}:
         result.findings.append(Finding("PICKLE", f"serialized Python objects run code when loaded ({ft.detail})"))
 
@@ -195,12 +280,23 @@ def check_secrets(path: Path, ft: FileType, result: CheckResult, size: int) -> N
 
 # ---------------------------------------------------------------- malware
 
+# ClamAV cannot scan more than 2 GiB - 1 byte of any file, whatever its settings say.
+PIECE_BYTES = 1_900_000_000
+# Each piece repeats the end of the one before, so nothing can hide across a cut.
+PIECE_OVERLAP = 16 * 1024 * 1024
+SIZE_LIMITS = ("Heuristics.Limits.Exceeded.MaxFileSize", "Heuristics.Limits.Exceeded.MaxScanSize",
+               "Heuristics.Limits.Exceeded.MaxScanTime")
+
+
 @dataclass
 class MalwareScanner:
-    """Runs ClamAV once over a directory. Files it could not fully scan are reported, not passed."""
+    """Runs ClamAV once over a directory, then again in pieces on whatever was over its limits.
+    Files it could not fully scan are reported, not passed."""
     binary: str | None = None
-    max_filesize: str = "4000M"
+    max_filesize: str = "2000M"
     version: str = ""
+    piece_bytes: int = PIECE_BYTES
+    piece_overlap: int = PIECE_OVERLAP
 
     @classmethod
     def detect(cls) -> "MalwareScanner":
@@ -236,3 +332,47 @@ class MalwareScanner:
             else:
                 infected[path] = signature
         return infected, limited, None
+
+    def scan_in_pieces(self, stream, workdir: Path, unpack: bool = True) -> tuple[int, str | None, str | None]:
+        """Scan every byte of a stream in overlapping pieces; return (pieces, signature, problem).
+
+        With unpack=False ClamAV does not open archives, for an archive whose contents are scanned separately."""
+        if not self.binary:
+            return 0, None, "ClamAV (clamscan) not installed"
+        if not 0 <= self.piece_overlap < self.piece_bytes:
+            raise ValueError("piece overlap must be smaller than the piece")
+        pieces, tail = 0, b""
+        with tempfile.TemporaryDirectory(prefix="pieces-", dir=workdir) as tmp:
+            piece = Path(tmp) / "piece"
+            while True:
+                size, fresh = len(tail), 0
+                with open(piece, "wb") as out:
+                    out.write(tail)
+                    while size < self.piece_bytes:
+                        chunk = stream.read(min(CHUNK, self.piece_bytes - size))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        size += len(chunk)
+                        fresh += len(chunk)
+                if pieces and not fresh:
+                    return pieces, None, None
+                cmd = [self.binary, "--infected", "--no-summary", "--stdout", f"--max-filesize={self.max_filesize}",
+                       f"--max-scansize={self.max_filesize}", "--max-scantime=0", "--alert-exceeds-max=yes"]
+                if not unpack:
+                    cmd.append("--scan-archive=no")
+                proc = subprocess.run(cmd + [str(piece)], capture_output=True, text=True)
+                pieces += 1
+                found = [line[: -len(" FOUND")].rsplit(": ", 1)[-1] for line in proc.stdout.splitlines() if line.endswith(" FOUND")]
+                malware = [s for s in found if not s.startswith("Heuristics.Limits.Exceeded")]
+                if malware:
+                    return pieces, malware[0], None
+                if found:
+                    return pieces, None, f"piece {pieces}: {found[0]}"
+                if proc.returncode != 0:
+                    return pieces, None, f"piece {pieces}: ClamAV error (exit {proc.returncode}): {proc.stderr.strip()[:300]}"
+                if size < self.piece_bytes:
+                    return pieces, None, None
+                with open(piece, "rb") as handle:
+                    handle.seek(size - self.piece_overlap)
+                    tail = handle.read()
