@@ -18,8 +18,11 @@ import datetime
 import gzip
 import hashlib
 import json
+import multiprocessing
 import tempfile
+import time
 import zlib
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -27,7 +30,7 @@ from . import checks, extract, sources
 from .identify import FileType, extension_mismatch, identify
 from .policy import Policy, verdict_for
 
-TOOL_VERSION = "0.3"
+TOOL_VERSION = "0.4"
 SPLITTABLE = {"zip", "tar", "gzip", "bzip2", "xz", "compress"}
 
 
@@ -61,24 +64,31 @@ def sha256_file(path: Path) -> str:
     return hash_file(path, ("sha256",))["sha256"]
 
 
-class Scanner:
-    def __init__(self, policy: Policy, limits: extract.Limits, malware: checks.MalwareScanner, workdir: Path):
+@dataclass
+class Item:
+    """One file waiting to be checked."""
+    real: Path
+    display: str
+    parent: str = ""
+    depth: int = 0
+
+
+class FileChecker:
+    """Inventories, unpacks and checks one file at a time. Runs in the scanner's process or in a worker."""
+
+    def __init__(self, policy: Policy, limits: extract.Limits, workdir: Path, budget: extract.Budget):
         self.policy = policy
         self.limits = limits
-        self.malware = malware
         self.workdir = workdir
-        self.budget = extract.Budget(limits)
-        self.records: list[FileRecord] = []
-        self.on_disk: dict[str, Path] = {}     # display path -> real path (for the malware pass)
+        self.budget = budget
 
-    # -- inventory and recursion ------------------------------------------------
-    def add(self, real: Path, display: str, parent: str = "", depth: int = 0) -> None:
+    def process(self, item: Item) -> tuple[FileRecord, list[Item]]:
+        """Return the file's record and the files unpacked from it, which are then processed the same way."""
+        real, display, parent, depth = item.real, item.display, item.parent, item.depth
         ft = identify(real)
         size = real.stat().st_size
         digests = hash_file(real)
         record = FileRecord(display, size, digests["sha256"], ft, parent, md5=digests["md5"])
-        self.records.append(record)
-        self.on_disk[display] = real
 
         mismatch = extension_mismatch(real, ft)
         if mismatch:
@@ -86,17 +96,17 @@ class Scanner:
 
         container = ft.kind in SPLITTABLE or (ft.detail.startswith("gzip") and ft.family in {"tabular", "text"})
         if container:
-            self.unpack(real, record, ft, display, depth)
-            return
+            return record, self.unpack(real, record, ft, display, depth)
         if ft.kind in {"7z", "rar", "zstd"}:
             record.findings.append(checks.Finding("ARCHIVE_UNSUPPORTED", f"{ft.kind} archives are not unpacked; contents unchecked"))
         self.check_file(real, record, ft)
+        return record, []
 
-    def unpack(self, real: Path, record: FileRecord, ft: FileType, display: str, depth: int) -> None:
+    def unpack(self, real: Path, record: FileRecord, ft: FileType, display: str, depth: int) -> list[Item]:
         record.ran.append("unpack")
         if depth >= self.limits.max_depth:
             record.findings.append(checks.Finding("ARCHIVE_LIMIT", f"nested deeper than {self.limits.max_depth} levels; not unpacked"))
-            return
+            return []
         target = Path(tempfile.mkdtemp(prefix="unpack-", dir=self.workdir))
         try:
             if ft.kind == "zip":
@@ -107,14 +117,16 @@ class Scanner:
                 result = extract.decompress_single(real, "gzip" if ft.detail.startswith("gzip") else ft.kind, target, self.budget, self.limits)
         except extract.LimitExceeded as error:
             record.findings.append(checks.Finding("ARCHIVE_LIMIT", str(error)))
-            return
+            return []
         for issue in result.issues:
             record.findings.append(checks.Finding(issue.code, issue.message, issue.member))
+        inside = []
         for member in sorted(result.extracted):
             if not extract.is_within(member, target):
                 record.findings.append(checks.Finding("ARCHIVE_TRAVERSAL", "member resolved outside the unpack directory", str(member)))
                 continue
-            self.add(member, f"{display}!/{member.relative_to(target).as_posix()}", display, depth + 1)
+            inside.append(Item(member, f"{display}!/{member.relative_to(target).as_posix()}", display, depth + 1))
+        return inside
 
     # -- per-file checks ---------------------------------------------------------
     def check_file(self, real: Path, record: FileRecord, ft: FileType) -> None:
@@ -138,40 +150,92 @@ class Scanner:
         record.ran.extend(result.ran)
         record.skipped.update(result.skipped)
 
-    # -- malware pass over everything on disk ------------------------------------
-    def malware_pass(self, roots: list[Path]) -> None:
-        """One ClamAV pass over everything, then every file it could not take whole.
 
-        Over its size or time limits, a data file is scanned in overlapping pieces. An archive passes
+_worker: FileChecker | None = None      # set once in each worker process
+
+
+def _start_worker(policy: Policy, limits: extract.Limits, workdir: Path, counter) -> None:
+    global _worker
+    _worker = FileChecker(policy, limits, workdir, extract.SharedBudget(limits, counter))
+
+
+def _process_in_worker(item: Item) -> tuple[FileRecord, list[Item]]:
+    return _worker.process(item)
+
+
+class Scanner:
+    def __init__(self, policy: Policy, limits: extract.Limits, malware: checks.MalwareScanner, workdir: Path, jobs: int = 1):
+        self.policy = policy
+        self.limits = limits
+        self.malware = malware
+        self.workdir = workdir
+        self.jobs = max(1, jobs)
+        self.records: list[FileRecord] = []
+        self.timings: dict = {}
+        self.on_disk: dict[str, Path] = {}     # display path -> real path (for the malware pass)
+
+    # -- inventory and recursion ------------------------------------------------
+    def add_all(self, items: list[Item]) -> None:
+        """Check every file and everything unpacked from it, `jobs` at a time. Reports keep one order however many run."""
+        done: dict[str, tuple[FileRecord, list[Item]]] = {}
+        if self.jobs == 1:
+            checker = FileChecker(self.policy, self.limits, self.workdir, extract.Budget(self.limits))
+            todo = list(items)
+            while todo:
+                item = todo.pop()
+                done[item.display] = checker.process(item)
+                todo.extend(done[item.display][1])
+        elif items:
+            context = multiprocessing.get_context("spawn")       # downloads may be running in threads; fork is unsafe then
+            counter = context.Value("q", 0)
+            with ProcessPoolExecutor(self.jobs, mp_context=context, initializer=_start_worker,
+                                     initargs=(self.policy, self.limits, self.workdir, counter)) as pool:
+                running = {pool.submit(_process_in_worker, item): item for item in items}
+                while running:
+                    finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        item = running.pop(future)
+                        done[item.display] = future.result()
+                        for child in done[item.display][1]:
+                            running[pool.submit(_process_in_worker, child)] = child
+        stack = list(reversed(items))
+        while stack:
+            item = stack.pop()
+            record, inside = done[item.display]
+            self.records.append(record)
+            self.on_disk[item.display] = item.real
+            stack.extend(reversed(inside))
+
+    # -- malware pass over everything on disk ------------------------------------
+    def malware_pass(self) -> None:
+        """ClamAV over every file it can take whole, then the rest another way.
+
+        Over ClamAV's size or time limits, a data file is scanned in overlapping pieces. An archive passes
         only if it was fully unpacked, everything inside was scanned, and its own bytes were scanned in pieces."""
-        by_real = {str(p.resolve()): d for d, p in self.on_disk.items()}
         records = {r.path: r for r in self.records}
-        infected, limited, error = {}, {}, None
-        for root in roots:
-            i, l, e = self.malware.scan_tree(root)
-            infected.update(i); limited.update(l); error = error or e
+        display_of = {real: display for display, real in self.on_disk.items()}
+        unpacked: dict[str, int] = {}                            # archive -> bytes found directly inside it
         for record in self.records:
-            if error:
-                record.skipped["malware"] = error
-                record.findings.append(checks.Finding("MALWARE_NOT_SCANNED", error))
+            unpacked[record.parent] = unpacked.get(record.parent, 0) + record.size
+        too_big = {real: checks.SIZE_LIMITS[0] for real, display in display_of.items()
+                   if records[display].size > checks.WHOLE_FILE_MAX_BYTES
+                   or unpacked.get(display, 0) > checks.ARCHIVE_WHOLE_MAX_BYTES}
+        infected, unscanned = self.malware.scan_files([real for real in display_of if real not in too_big], self.workdir)
+        unscanned.update(too_big)
+        over: dict[int, list[tuple[str, str]]] = {}
+        for real, display in display_of.items():
+            record = records[display]
+            if real in infected:
+                record.findings.append(checks.Finding("MALWARE_DETECTED", f"ClamAV: {infected[real]}"))
+            if real in unscanned:
+                over.setdefault(display.count("!/"), []).append((display, unscanned[real]))
             else:
                 record.ran.append("malware")
-        if error:
-            return
-        for path, signature in infected.items():
-            display = by_real.get(str(Path(path).resolve()))
-            if display:
-                records[display].findings.append(checks.Finding("MALWARE_DETECTED", f"ClamAV: {signature}"))
-        over = {}
-        for path, signature in limited.items():
-            display = by_real.get(str(Path(path).resolve()))
-            if display:
-                over[display] = signature
-        for display in sorted(over, key=lambda d: d.count("!/"), reverse=True):      # contents before their archive
-            self.scan_over_limit(records[display], over[display])
+        for depth in sorted(over, reverse=True):                 # contents before the archive they came from
+            with ThreadPoolExecutor(self.jobs) as pool:
+                list(pool.map(lambda job: self.scan_over_limit(records[job[0]], job[1]), over[depth]))
 
     def scan_over_limit(self, record: FileRecord, signature: str) -> None:
-        record.ran.remove("malware")
         real = self.on_disk[record.path]
         whole = lambda: open(real, "rb")  # noqa: E731
         gzipped = record.file_type.detail.startswith("gzip")
@@ -215,7 +279,7 @@ class Scanner:
 
 def scan_submission(source: Path, out_dir: Path, policy: Policy | None = None,
                     limits: extract.Limits | None = None, malware: checks.MalwareScanner | None = None,
-                    workdir: Path | None = None) -> dict:
+                    workdir: Path | None = None, jobs: int = 1) -> dict:
     source = Path(source)
     policy = policy or Policy()
     limits = limits or extract.Limits()
@@ -225,21 +289,21 @@ def scan_submission(source: Path, out_dir: Path, policy: Policy | None = None,
     started = datetime.datetime.now(datetime.timezone.utc)
 
     with tempfile.TemporaryDirectory(prefix="refscan-", dir=workdir) as tmp:
-        scanner = Scanner(policy, limits, malware, Path(tmp))
+        scanner = Scanner(policy, limits, malware, Path(tmp), jobs)
+        clock = time.monotonic()
         if source.is_dir():
             files = sorted(p for p in source.rglob("*") if p.is_file() and not p.is_symlink())
             for link in sorted(p for p in source.rglob("*") if p.is_symlink()):
                 scanner.records.append(FileRecord(link.relative_to(source).as_posix(), 0, "", FileType("link", "unknown"),
                                                   findings=[checks.Finding("ARCHIVE_LINK", "symbolic link in submission not followed")]))
-            for path in files:
-                scanner.add(path, path.relative_to(source).as_posix())
             submitted = [(path, path.relative_to(source).as_posix()) for path in files]
-            roots = [source, Path(tmp)]
         else:
-            scanner.add(source, source.name)
             submitted = [(source, source.name)]
-            roots = [source, Path(tmp)]
-        scanner.malware_pass(roots)
+        scanner.add_all([Item(real, rel) for real, rel in submitted])
+        checked = time.monotonic()
+        scanner.malware_pass()
+        scanner.timings = {"jobs": jobs, "file_checks_seconds": round(checked - clock, 1),
+                           "malware_scan_seconds": round(time.monotonic() - checked, 1)}
         verification = verify_sources(scanner, submitted)
         summary = write_reports(scanner, out_dir, source, policy, malware, started, verification)
     return summary
@@ -348,6 +412,7 @@ def write_reports(scanner: Scanner, out_dir: Path, source: Path, policy: Policy,
         "files_by_kind": dict(sorted(by_kind.items())),
         "coverage": {"files_not_fully_checked": len(not_fully_checked), "examples": not_fully_checked[:20]},
         "malware_scan": malware_scan,
+        "timings": scanner.timings,
         "source_verification": {"by_status": dict(sorted(by_status.items())),
                                 "listed_but_not_submitted": len(verification["listed_not_submitted"])},
         "malware_scanner": malware.version or ("not installed" if not malware.binary else "clamscan"),

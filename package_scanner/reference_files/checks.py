@@ -12,7 +12,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -218,12 +220,17 @@ FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 SIGN_ONLY = re.compile(r"^[+-]+$")
 NUMERIC = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
 
+# What a formula needs before it can do anything but show an error or a number: a function
+# call such as HYPERLINK(...), a DDE link (program|topic) or a reference to another file or
+# sheet (!). Phone numbers ("+33 1 53 70") and notes ("= standard inoculum") have none.
+FORMULA_ACTIVE = re.compile(r"[^\W\d][\w.]*\s*\(|[|!]")
+
 
 def check_tabular(path: Path, ft: FileType, result: CheckResult, opener=None) -> None:
     """Cells that a spreadsheet would execute as a formula when the file is opened."""
     result.ran.append("formula-injection")
     delimiter = "\t" if ft.kind == "tsv" else ","
-    hits, first = 0, []
+    hits, first, inert, first_inert = 0, [], 0, []
     raw = opener() if opener else open(path, "rb")
     with raw, io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="") as text:
         csv.field_size_limit(16 * 1024 * 1024)
@@ -231,14 +238,23 @@ def check_tabular(path: Path, ft: FileType, result: CheckResult, opener=None) ->
             for row_number, row in enumerate(csv.reader(text, delimiter=delimiter), start=1):
                 for col_number, cell in enumerate(row, start=1):
                     if cell and cell.startswith(FORMULA_PREFIXES) and not NUMERIC.match(cell.strip()) and not SIGN_ONLY.match(cell):
-                        hits += 1
-                        if len(first) < 5:
-                            first.append(f"row {row_number} col {col_number}: {cell[:40]!r}")
+                        where = f"row {row_number} col {col_number}: {cell[:40]!r}"
+                        if FORMULA_ACTIVE.search(cell):
+                            hits += 1
+                            if len(first) < 5:
+                                first.append(where)
+                        else:
+                            inert += 1
+                            if len(first_inert) < 5:
+                                first_inert.append(where)
         except csv.Error as error:
             result.findings.append(Finding("UNREADABLE", f"tabular file could not be parsed: {error}"))
     if hits:
         result.findings.append(Finding("CSV_FORMULA", f"{hits} cell(s) would be treated as formulas by a spreadsheet",
                                        "; ".join(first)))
+    if inert:
+        result.findings.append(Finding("FORMULA_LIKE_TEXT", f"{inert} cell(s) start like a formula but cannot run anything",
+                                       "; ".join(first_inert)))
 
 
 # ---------------------------------------------------------------- secrets
@@ -286,6 +302,16 @@ PIECE_BYTES = 1_900_000_000
 PIECE_OVERLAP = 16 * 1024 * 1024
 SIZE_LIMITS = ("Heuristics.Limits.Exceeded.MaxFileSize", "Heuristics.Limits.Exceeded.MaxScanSize",
                "Heuristics.Limits.Exceeded.MaxScanTime")
+# Above this (2000M) a file goes straight to pieces.
+WHOLE_FILE_MAX_BYTES = 2000 * 1024 ** 2
+# An archive holding more than this is scanned by its contents, instead of unpacking it a second time inside ClamAV.
+ARCHIVE_WHOLE_MAX_BYTES = 256 * 1024 ** 2
+
+NOT_MALWARE = ("Heuristics.Limits.Exceeded", "Heuristics.Encrypted")      # ClamAV's "could not look inside" alerts
+
+# Starting ClamAV costs about 15 seconds, so a second process needs enough to do.
+MIN_BYTES_PER_PROCESS = 256 * 1024 ** 2
+SMALL_FILE_COST = 64 * 1024
 
 
 @dataclass
@@ -294,14 +320,19 @@ class MalwareScanner:
     Files it could not fully scan are reported, not passed."""
     binary: str | None = None
     max_filesize: str = "2000M"
+    max_scansize: str = "4000M"          # a file plus whatever ClamAV finds inside it; must exceed max_filesize
     version: str = ""
     piece_bytes: int = PIECE_BYTES
     piece_overlap: int = PIECE_OVERLAP
+    jobs: int = 1                        # ClamAV processes at once; each needs about 1.5 GB of memory
+
+    def __post_init__(self):
+        self._slots = threading.BoundedSemaphore(max(1, self.jobs))
 
     @classmethod
-    def detect(cls) -> "MalwareScanner":
+    def detect(cls, jobs: int = 1) -> "MalwareScanner":
         binary = shutil.which("clamscan")
-        scanner = cls(binary)
+        scanner = cls(binary, jobs=jobs)
         if binary:
             try:
                 scanner.version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
@@ -309,70 +340,139 @@ class MalwareScanner:
                 scanner.version = "unknown"
         return scanner
 
-    def scan_tree(self, root: Path) -> tuple[dict[str, str], dict[str, str], str | None]:
-        """Return ({path: signature}, {path: reason not fully scanned}, error)."""
+    def scan_files(self, paths: list[Path], workdir: Path) -> tuple[dict[Path, str], dict[Path, str]]:
+        """Scan files, split between up to `jobs` ClamAV processes; return ({path: signature}, {path: why not scanned}).
+
+        Each process gets a folder of numbered links to its files, so no file name can confuse the
+        result, and ClamAV must report on every one: a file it says nothing about counts as not scanned."""
         if not self.binary:
-            return {}, {}, "ClamAV (clamscan) not installed"
-        cmd = [self.binary, "--recursive", "--infected", "--no-summary", "--stdout",
-               f"--max-filesize={self.max_filesize}", f"--max-scansize={self.max_filesize}",
-               "--alert-exceeds-max=yes", "--alert-encrypted=yes", str(root)]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-        except OSError as error:
-            return {}, {}, f"ClamAV failed to run: {error}"
-        if proc.returncode not in (0, 1):
-            return {}, {}, f"ClamAV error (exit {proc.returncode}): {proc.stderr.strip()[:300]}"
-        infected, limited = {}, {}
+            return {}, {p: "ClamAV (clamscan) not installed" for p in paths}
+        sized = sorted(((p.stat().st_size, str(p), p) for p in paths), reverse=True)
+        workers = max(1, min(self.jobs, len(sized), 1 + sum(s for s, _, _ in sized) // MIN_BYTES_PER_PROCESS))
+        shards: list[list[Path]] = [[] for _ in range(workers)]
+        load = [0] * workers
+        for size, _, path in sized:                                   # biggest first, to the least busy process
+            lightest = load.index(min(load))
+            shards[lightest].append(path)
+            load[lightest] += size + SMALL_FILE_COST
+        infected: dict[Path, str] = {}
+        unscanned: dict[Path, str] = {}
+        with ThreadPoolExecutor(workers) as pool:
+            for found, missed in pool.map(lambda shard: self._scan_shard(shard, workdir), [s for s in shards if s]):
+                infected.update(found)
+                unscanned.update(missed)
+        return infected, unscanned
+
+    def _scan_shard(self, shard: list[Path], workdir: Path) -> tuple[dict[Path, str], dict[Path, str]]:
+        with tempfile.TemporaryDirectory(prefix="shard-", dir=workdir) as tmp, self._slots:
+            root = Path(tmp).resolve()
+            for number, path in enumerate(shard):
+                (root / str(number)).symlink_to(path.resolve())
+            cmd = [self.binary, "--recursive", "--follow-file-symlinks=2", "--no-summary", "--stdout",
+                   f"--max-filesize={self.max_filesize}", f"--max-scansize={self.max_scansize}",
+                   "--max-scantime=600000", "--alert-exceeds-max=yes", "--alert-encrypted=yes", str(root)]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+            except OSError as error:
+                return {}, {p: f"ClamAV failed to run: {error}" for p in shard}
+        # Exit 2 can mean ClamAV failed to start or only that one file could not be read, so each file
+        # is judged by its own line; with no line it is not scanned.
+        silent = "no result from ClamAV" if proc.returncode in (0, 1) else self._error(proc)
+        reported: dict[int, str] = {}
         for line in proc.stdout.splitlines():
-            if not line.endswith(" FOUND") or ": " not in line:
+            m = re.fullmatch(re.escape(str(root)) + r"/(\d+): (.+)", line)
+            if m:
+                number, status = int(m.group(1)), m.group(2)
+                kept = reported.get(number, "")
+                if not kept or (status.endswith(" FOUND") and (not kept.endswith(" FOUND") or kept.startswith(NOT_MALWARE))):
+                    reported[number] = status                        # malware outranks a limit, a limit outranks OK
+        infected, unscanned = {}, {}
+        for number, path in enumerate(shard):
+            status = reported.get(number, silent)
+            if status in {"OK", "Empty file"}:
                 continue
-            path, signature = line[: -len(" FOUND")].rsplit(": ", 1)
-            if signature.startswith("Heuristics.Limits.Exceeded") or signature.startswith("Heuristics.Encrypted"):
-                limited[path] = signature
-            else:
+            signature = status[: -len(" FOUND")] if status.endswith(" FOUND") else ""
+            if signature and not signature.startswith(NOT_MALWARE):
                 infected[path] = signature
-        return infected, limited, None
+            else:
+                unscanned[path] = signature or status
+        return infected, unscanned
+
+    @staticmethod
+    def _error(proc) -> str:
+        lines = [line for line in proc.stderr.splitlines() if line.strip() and not line.startswith("LibClamAV Warning")]
+        return f"ClamAV error (exit {proc.returncode}): {' '.join(lines)[:300]}".rstrip(": ")
 
     def scan_in_pieces(self, stream, workdir: Path, unpack: bool = True) -> tuple[int, str | None, str | None]:
         """Scan every byte of a stream in overlapping pieces; return (pieces, signature, problem).
 
-        With unpack=False ClamAV does not open archives, for an archive whose contents are scanned separately."""
+        With unpack=False ClamAV does not open archives, for an archive whose contents are scanned separately.
+        Pieces are cut in order and scanned side by side; at most `jobs` exist at once across all files."""
         if not self.binary:
             return 0, None, "ClamAV (clamscan) not installed"
         if not 0 <= self.piece_overlap < self.piece_bytes:
             raise ValueError("piece overlap must be smaller than the piece")
-        pieces, tail = 0, b""
-        with tempfile.TemporaryDirectory(prefix="pieces-", dir=workdir) as tmp:
-            piece = Path(tmp) / "piece"
-            while True:
-                size, fresh = len(tail), 0
-                with open(piece, "wb") as out:
-                    out.write(tail)
-                    while size < self.piece_bytes:
-                        chunk = stream.read(min(CHUNK, self.piece_bytes - size))
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        size += len(chunk)
-                        fresh += len(chunk)
-                if pieces and not fresh:
-                    return pieces, None, None
-                cmd = [self.binary, "--infected", "--no-summary", "--stdout", f"--max-filesize={self.max_filesize}",
-                       f"--max-scansize={self.max_filesize}", "--max-scantime=0", "--alert-exceeds-max=yes"]
-                if not unpack:
-                    cmd.append("--scan-archive=no")
+        results = []
+        with tempfile.TemporaryDirectory(prefix="pieces-", dir=workdir) as tmp, ThreadPoolExecutor(max(1, self.jobs)) as pool:
+            tail, number, last = b"", 0, False
+            while not last:
+                self._slots.acquire()
+                submitted = False
+                try:
+                    piece = Path(tmp) / f"piece-{number + 1}"
+                    size, fresh = len(tail), 0
+                    with open(piece, "wb") as out:
+                        out.write(tail)
+                        while size < self.piece_bytes:
+                            chunk = stream.read(min(CHUNK, self.piece_bytes - size))
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            size += len(chunk)
+                            fresh += len(chunk)
+                    last = size < self.piece_bytes
+                    if number and not fresh:
+                        piece.unlink()
+                        break
+                    if not last:
+                        with open(piece, "rb") as handle:
+                            handle.seek(size - self.piece_overlap)
+                            tail = handle.read()
+                    number += 1
+                    results.append(pool.submit(self._scan_piece, piece, number, unpack))
+                    submitted = True                                 # the scan gives the slot back
+                finally:
+                    if not submitted:
+                        self._slots.release()
+                if any(r.done() and any(r.result()) for r in results):
+                    break                                            # malware or a problem already settles it
+            outcomes = [r.result() for r in results]
+        signature = next((s for s, _ in outcomes if s), None)
+        problem = None if signature else next((p for _, p in outcomes if p), None)
+        return len(outcomes), signature, problem
+
+    def _scan_piece(self, piece: Path, number: int, unpack: bool) -> tuple[str | None, str | None]:
+        try:
+            cmd = [self.binary, "--no-summary", "--stdout", f"--max-filesize={self.max_filesize}",
+                   f"--max-scansize={self.max_scansize}", "--max-scantime=0", "--alert-exceeds-max=yes"]
+            if not unpack:
+                cmd.append("--scan-archive=no")
+            try:
                 proc = subprocess.run(cmd + [str(piece)], capture_output=True, text=True)
-                pieces += 1
-                found = [line[: -len(" FOUND")].rsplit(": ", 1)[-1] for line in proc.stdout.splitlines() if line.endswith(" FOUND")]
-                malware = [s for s in found if not s.startswith("Heuristics.Limits.Exceeded")]
-                if malware:
-                    return pieces, malware[0], None
-                if found:
-                    return pieces, None, f"piece {pieces}: {found[0]}"
-                if proc.returncode != 0:
-                    return pieces, None, f"piece {pieces}: ClamAV error (exit {proc.returncode}): {proc.stderr.strip()[:300]}"
-                if size < self.piece_bytes:
-                    return pieces, None, None
-                with open(piece, "rb") as handle:
-                    handle.seek(size - self.piece_overlap)
-                    tail = handle.read()
+            except OSError as error:
+                return None, f"piece {number}: ClamAV failed to run: {error}"
+            statuses = [line.rsplit(": ", 1)[-1] for line in proc.stdout.splitlines() if f"/{piece.name}: " in line]
+            found = [s[: -len(" FOUND")] for s in statuses if s.endswith(" FOUND")]
+            malware = [s for s in found if not s.startswith("Heuristics.Limits.Exceeded")]
+            if malware:
+                return malware[0], None
+            if found:
+                return None, f"piece {number}: {found[0]}"
+            if proc.returncode != 0:
+                return None, f"piece {number}: {self._error(proc)}"
+            if not any(s in {"OK", "Empty file"} for s in statuses):
+                return None, f"piece {number}: no result from ClamAV"
+            return None, None
+        finally:
+            piece.unlink(missing_ok=True)
+            self._slots.release()

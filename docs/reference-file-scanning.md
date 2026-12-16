@@ -100,12 +100,21 @@ malware-scanned, an unreadable file or an unrecognised type all appear as findin
 ## Large files
 
 Every step streams in 8 MB chunks; a 2 GB CSV peaked at 61 MB of memory.
-Throughput was about 23 MB/s on a laptop, dominated by the formula and secrets
-checks, so a 10 GB file takes minutes and a 170 GB file about two hours.
+
+Work runs side by side, one job per processor (`--jobs`, which needs about
+1.5 GB of memory each): files are checked in separate processes, ClamAV runs as
+several processes with the files split evenly between them, and the pieces of a
+large file are scanned at the same time. The loader also downloads several files
+at once (`--downloads`, default 4 per source) and keeps downloading while a
+batch is scanned. The evidence is identical however many jobs run. ClamAV must
+report a result for every file; one it says nothing about is held as
+`MALWARE_NOT_SCANNED`. `summary.json` records the timings, and the load log
+prints the speed of each batch.
 
 ClamAV cannot scan more than 2 GiB of any one file, whatever its settings say.
 No file passes without a malware scan, so a file over ClamAV's size or time
-limits gets a second pass, recorded in `coverage.csv`:
+limits is scanned another way, recorded in `coverage.csv`. Archives holding more
+than 256 MB go straight to this route, so their contents are not unpacked twice:
 
 | Over-limit file | How it is scanned | Recorded as |
 |---|---|---|
@@ -165,7 +174,7 @@ approved source with a checksum match.
 
 ### AWS resources (`deployment/cfn/reference-ecs-stack.yaml`)
 
-One ECS-on-EC2 worker (m7i.xlarge by default) with an encrypted 2 TB gp3 data
+One ECS-on-EC2 worker (m7i.4xlarge by default: 16 processors, 64 GB) with an encrypted 2 TB gp3 data
 volume at `/data`, deleted with the instance. The auto-scaling group sits at 0
 between loads. Also: the task definition (pinned image tag), a private
 TLS-only data bucket (retained if the stack is deleted), an immutable-tag ECR
@@ -196,7 +205,6 @@ scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 20
   worker scaling itself down when a load ends without anyone waiting on it.
 - NCBI GenBank genomes: a recursive listing of genomes/all/GCA is millions of
   folders; enumerating from assembly_summary_genbank.txt would be faster.
-- Parallel scanning: the scanner is single-threaded (tens of MB/s on text).
 - Cyber's view on scanning in pieces, and on `PICKLE_DATA_ONLY` files.
 - Database formats not yet recognised: bowtie2 indexes, GTDB sketches.
 - ClamAV and `oletools` in the scan image; offline signature database updates

@@ -20,6 +20,7 @@ DEFAULT_ACTIONS = {
     "EXECUTABLE": "block",
     "PICKLE": "block",
     "PICKLE_DATA_ONLY": "review",
+    "FORMULA_LIKE_TEXT": "info",      # no function call, DDE link or outside reference
     "OFFICE_MACROS": "block",
     "ARCHIVE_TRAVERSAL": "block",
     "ARCHIVE_LIMIT": "block",

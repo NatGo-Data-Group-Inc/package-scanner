@@ -60,6 +60,21 @@ class Budget:
             raise LimitExceeded(f"unpacked total exceeds {self.limits.max_total_bytes} bytes")
 
 
+class SharedBudget(Budget):
+    """The same budget, counted across worker processes (counter is a multiprocessing.Value)."""
+
+    def __init__(self, limits: Limits, counter):
+        super().__init__(limits)
+        self.counter = counter
+
+    def take(self, n: int) -> None:
+        with self.counter.get_lock():
+            self.counter.value += n
+            self.used = self.counter.value
+        if self.used > self.limits.max_total_bytes:
+            raise LimitExceeded(f"unpacked total exceeds {self.limits.max_total_bytes} bytes")
+
+
 def safe_member_path(name: str) -> PurePosixPath | None:
     """Normalise an archive member name; None if it is absolute or escapes upward."""
     name = name.replace("\\", "/")
