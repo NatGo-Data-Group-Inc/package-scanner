@@ -73,8 +73,9 @@ class Source:
     max_depth: int = 10
     policy: dict = field(default_factory=dict)
     notes: str = ""
-    unpack: bool = False            # publish an archive's files instead of the archive
+    unpack: list[str] = field(default_factory=list)         # archives to publish as the files inside them; true means all
     leave_out: list[str] = field(default_factory=list)      # with unpack: files not to publish, e.g. "*.py"
+    checksums: list[str] = field(default_factory=list)      # checksum files kept apart from the data; the name may hold a *
 
     @property
     def transport(self) -> str:
@@ -146,7 +147,15 @@ def load_sources(path_or_text: str | Path) -> list[Source]:
                           include=list(raw.get("include") or ["*"]), exclude=list(raw.get("exclude") or []),
                           recursive=bool(raw.get("recursive", False)), max_depth=int(raw.get("max_depth", 10)),
                           policy=dict(raw.get("policy") or {}), notes=str(raw.get("notes", "")),
-                          unpack=bool(raw.get("unpack", False)), leave_out=[str(g) for g in raw.get("leave_out") or []]))
+                          unpack=["*"] if raw.get("unpack") is True else [str(g) for g in raw.get("unpack") or []],
+                          leave_out=[str(g) for g in raw.get("leave_out") or []],
+                          checksums=[str(u) for u in raw.get("checksums") or []]))
+        if not isinstance(raw.get("unpack", False), (bool, list)):
+            problems.append(f"{sid}: unpack must be true or a list of archive names")
+        for url in raw.get("checksums") or []:
+            parsed = urllib.parse.urlparse(str(url))
+            if parsed.scheme not in ALLOWED_SCHEMES or not parsed.netloc:
+                problems.append(f"{sid}: {url!r} is not an http(s) URL")
         if raw.get("leave_out") and not raw.get("unpack"):
             problems.append(f"{sid}: leave_out needs unpack")
     if not out and not problems:
@@ -165,6 +174,19 @@ def safe_rel(path: str) -> str | None:
 
 def wanted(name: str, source: Source) -> bool:
     return any(fnmatch.fnmatch(name, g) for g in source.include) and not any(fnmatch.fnmatch(name, g) for g in source.exclude)
+
+
+def list_checksums(source: Source, url: str) -> Iterator[Remote]:
+    """The checksum files a source keeps in another folder. A * in the name is looked up in that folder's listing."""
+    folder, _, name = url.rpartition("/")
+    if "*" not in name:
+        found = [Remote(source.id, name, url)]
+    else:
+        found = list(list_remote(Source(source.id, "listing", [folder + "/"], source.dest, include=[name])))
+    for remote in found:
+        if not is_checksum_file(remote.rel):
+            raise FetchError(f"{remote.rel} is not a checksum file this scanner can read")
+        yield remote
 
 
 def is_checksum_file(rel: str) -> bool:
@@ -400,6 +422,14 @@ def fetch_changed(source: Source, state: dict, target: Path, errors: list[str], 
     except FetchError as error:
         errors.append(f"{source.id}: could not list {source.urls[0]}: {error}")
         return
+    for url in source.checksums:
+        try:
+            found = list(list_checksums(source, url))
+            if not found:
+                errors.append(f"{source.id}: no checksum file matched {url}")
+            remotes.extend(found if remotes else [])
+        except FetchError as error:
+            errors.append(f"{source.id}: could not list {url}: {error}")
     if not remotes:
         errors.append(f"{source.id}: nothing matched at {source.urls[0]}")
     # Checksum files first, so every batch can be verified whatever its boundaries.

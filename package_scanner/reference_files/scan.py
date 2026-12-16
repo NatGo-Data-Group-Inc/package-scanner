@@ -30,7 +30,7 @@ from . import checks, extract, sources
 from .identify import FileType, extension_mismatch, identify
 from .policy import Policy, verdict_for
 
-TOOL_VERSION = "0.4"
+TOOL_VERSION = "0.5"
 SPLITTABLE = {"zip", "tar", "gzip", "bzip2", "xz", "compress"}
 
 
