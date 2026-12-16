@@ -269,6 +269,9 @@ SECRET_PATTERNS = {
     "Slack token": re.compile(rb"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
     "password assignment": re.compile(rb"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
 }
+# GenBank records hold protein sequences in capitals, and one starting AKIA or ASIA reads like a key id.
+# Key ids mix in digits and protein letters never do, so in these files a match must contain a digit.
+GENBANK_KEY_ID = re.compile(rb"\b(?:AKIA|ASIA)(?=[A-Z]*[0-9])[0-9A-Z]{16}\b")
 SECRET_SCAN_MAX_BYTES = 20 * 1024 ** 3   # skip secret scanning above 20 GiB of text; reported in coverage
 
 
@@ -280,6 +283,9 @@ def check_secrets(path: Path, ft: FileType, result: CheckResult, size: int) -> N
         result.skipped["secrets"] = f"file larger than {SECRET_SCAN_MAX_BYTES // 1024 ** 3} GiB"
         return
     result.ran.append("secrets")
+    patterns = dict(SECRET_PATTERNS)
+    if ft.kind == "genbank":
+        patterns["AWS access key id"] = GENBANK_KEY_ID
     found: dict[str, int] = {}
     tail = b""
     with open(path, "rb") as handle:
@@ -288,7 +294,7 @@ def check_secrets(path: Path, ft: FileType, result: CheckResult, size: int) -> N
             if not chunk:
                 break
             data = tail + chunk
-            for label, pattern in SECRET_PATTERNS.items():
+            for label, pattern in patterns.items():
                 count = len(pattern.findall(data))
                 if count:
                     found[label] = found.get(label, 0) + count

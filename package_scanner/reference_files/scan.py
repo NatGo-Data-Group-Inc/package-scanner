@@ -30,7 +30,7 @@ from . import checks, extract, sources
 from .identify import FileType, extension_mismatch, identify
 from .policy import Policy, verdict_for
 
-TOOL_VERSION = "0.5"
+TOOL_VERSION = "0.6"
 SPLITTABLE = {"zip", "tar", "gzip", "bzip2", "xz", "compress"}
 
 
@@ -91,7 +91,9 @@ class FileChecker:
         record = FileRecord(display, size, digests["sha256"], ft, parent, md5=digests["md5"])
 
         mismatch = extension_mismatch(real, ft)
-        if mismatch:
+        if ft.kind == "empty" and parent:
+            record.findings.append(checks.Finding("EMPTY_FILE", "zero-byte file inside an archive"))
+        elif mismatch:
             record.findings.append(checks.Finding("TYPE_MISMATCH", mismatch))
 
         container = ft.kind in SPLITTABLE or (ft.detail.startswith("gzip") and ft.family in {"tabular", "text"})
