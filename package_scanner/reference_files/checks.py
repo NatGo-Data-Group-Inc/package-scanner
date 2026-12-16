@@ -302,6 +302,7 @@ PIECE_BYTES = 1_900_000_000
 PIECE_OVERLAP = 16 * 1024 * 1024
 SIZE_LIMITS = ("Heuristics.Limits.Exceeded.MaxFileSize", "Heuristics.Limits.Exceeded.MaxScanSize",
                "Heuristics.Limits.Exceeded.MaxScanTime")
+TOTAL_LIMIT = "Heuristics.Limits.Exceeded.MaxScanSize"
 # Above this (2000M) a file goes straight to pieces.
 WHOLE_FILE_MAX_BYTES = 2000 * 1024 ** 2
 # An archive holding more than this is scanned by its contents, instead of unpacking it a second time inside ClamAV.
@@ -453,26 +454,53 @@ class MalwareScanner:
 
     def _scan_piece(self, piece: Path, number: int, unpack: bool) -> tuple[str | None, str | None]:
         try:
-            cmd = [self.binary, "--no-summary", "--stdout", f"--max-filesize={self.max_filesize}",
-                   f"--max-scansize={self.max_scansize}", "--max-scantime=0", "--alert-exceeds-max=yes"]
-            if not unpack:
-                cmd.append("--scan-archive=no")
-            try:
-                proc = subprocess.run(cmd + [str(piece)], capture_output=True, text=True)
-            except OSError as error:
-                return None, f"piece {number}: ClamAV failed to run: {error}"
-            statuses = [line.rsplit(": ", 1)[-1] for line in proc.stdout.splitlines() if f"/{piece.name}: " in line]
-            found = [s[: -len(" FOUND")] for s in statuses if s.endswith(" FOUND")]
-            malware = [s for s in found if not s.startswith("Heuristics.Limits.Exceeded")]
-            if malware:
-                return malware[0], None
-            if found:
-                return None, f"piece {number}: {found[0]}"
-            if proc.returncode != 0:
-                return None, f"piece {number}: {self._error(proc)}"
-            if not any(s in {"OK", "Empty file"} for s in statuses):
-                return None, f"piece {number}: no result from ClamAV"
-            return None, None
+            signature, problem = self._clamscan_piece(piece, unpack, self.piece_bytes)
+            return signature, f"piece {number}: {problem}" if problem else None
         finally:
             piece.unlink(missing_ok=True)
             self._slots.release()
+
+    def _clamscan_piece(self, piece: Path, unpack: bool, size: int) -> tuple[str | None, str | None]:
+        """Scan one piece. Binary data can look to ClamAV like many embedded files, which count towards its
+        total limit; a piece that goes over it is cut into four overlapping parts, and those are scanned."""
+        cmd = [self.binary, "--no-summary", "--stdout", f"--max-filesize={self.max_filesize}",
+               f"--max-scansize={self.max_scansize}", "--max-scantime=0", "--alert-exceeds-max=yes"]
+        if not unpack:
+            cmd.append("--scan-archive=no")
+        try:
+            proc = subprocess.run(cmd + [str(piece)], capture_output=True, text=True)
+        except OSError as error:
+            return None, f"ClamAV failed to run: {error}"
+        statuses = [line.rsplit(": ", 1)[-1] for line in proc.stdout.splitlines() if f"/{piece.name}: " in line]
+        found = [s[: -len(" FOUND")] for s in statuses if s.endswith(" FOUND")]
+        malware = [s for s in found if not s.startswith("Heuristics.Limits.Exceeded")]
+        if malware:
+            return malware[0], None
+        if found:
+            part_size = size // 4
+            if found[0] != TOTAL_LIMIT or part_size <= 2 * self.piece_overlap:
+                return None, found[0]
+            part = piece.with_name(piece.name + "-part")
+            try:
+                with open(piece, "rb") as whole:
+                    at, end = 0, piece.stat().st_size
+                    while True:
+                        whole.seek(at)
+                        with open(part, "wb") as out:
+                            left = part_size
+                            while left and (chunk := whole.read(min(CHUNK, left))):
+                                out.write(chunk)
+                                left -= len(chunk)
+                        signature, problem = self._clamscan_piece(part, unpack, part_size)
+                        if signature or problem:
+                            return signature, problem
+                        if at + part_size >= end:
+                            return None, None
+                        at += part_size - self.piece_overlap
+            finally:
+                part.unlink(missing_ok=True)
+        if proc.returncode != 0:
+            return None, self._error(proc)
+        if not any(s in {"OK", "Empty file"} for s in statuses):
+            return None, "no result from ClamAV"
+        return None, None

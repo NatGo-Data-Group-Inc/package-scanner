@@ -530,6 +530,21 @@ class EveryByteIsScanned(unittest.TestCase):
         _, _, codes = self.scan()
         self.assertIn("MALWARE_NOT_SCANNED", codes["big.fa"])
 
+    def test_piece_over_the_total_limit_is_cut_smaller(self):
+        # ClamAV stand-in: a 1500-byte piece is over the total limit, its 375-byte parts are not.
+        script = FAKE_CLAMSCAN.replace('    if os.environ.get("FAKE_CLAM_LIMIT")', """    if 400 < len(data) <= 1500 and "piece" in p:
+        print(p + ": Heuristics.Limits.Exceeded.MaxScanSize FOUND"); hit = True; continue
+    if os.environ.get("FAKE_CLAM_LIMIT")""")
+        Path(self.malware.binary).write_text(script)
+        (self.sub / "ok.fa").write_bytes(self.noise(5000))
+        for at in (350, 1300, 4000, 5000 - len(self.EICAR)):
+            data = bytearray(b"x" * 5000)
+            data[at:at + len(self.EICAR)] = self.EICAR
+            (self.sub / f"bad{at}.txt").write_bytes(bytes(data))
+        _, coverage, codes = self.scan()
+        self.assertEqual(coverage["ok.fa"]["verdict"], "PASS")
+        self.assertEqual(sum("MALWARE_DETECTED" in c for c in codes.values()), 4)
+
     def test_a_file_clamav_says_nothing_about_is_held(self):
         (self.sub / "ok.txt").write_text("fine\n")
         (self.sub / "silent.txt").write_text("PRETEND-SILENT\n")

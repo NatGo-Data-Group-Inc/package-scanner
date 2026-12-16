@@ -118,7 +118,7 @@ than 256 MB go straight to this route, so their contents are not unpacked twice:
 
 | Over-limit file | How it is scanned | Recorded as |
 |---|---|---|
-| Data file | In 1.9 GB pieces, each repeating the last 16 MB of the one before, so nothing can hide across a cut | `malware-pieces(N)` |
+| Data file | In 1.9 GB pieces, each repeating the last 16 MB of the one before, so nothing can hide across a cut. A piece over ClamAV's total limit is cut into four smaller overlapping parts | `malware-pieces(N)` |
 | Gzipped sequence data | The compressed file in pieces, then everything it unpacks to in pieces | also `malware-unpacked-pieces(N)` |
 | Archive | Every file inside is scanned on its own, and the archive's own bytes in pieces. Only if it unpacked completely and everything inside was scanned | `malware-contents+pieces(N)` |
 | Office, PDF, programs, pickle, 7z/RAR/zstd, encrypted | Not scanned in pieces, because ClamAV has to read these whole or they cannot be opened | held as `MALWARE_NOT_SCANNED` |
