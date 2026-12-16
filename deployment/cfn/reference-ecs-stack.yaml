@@ -250,7 +250,7 @@ Resources:
       AutoScalingGroupName: !Sub '${EnvironmentName}-reference-linux-amd64'
       MinSize: '0'
       MaxSize: !Ref MaxWorkers
-      DesiredCapacity: '0'
+      # No DesiredCapacity: setting it here would shut off every running load whenever this group is updated.
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
