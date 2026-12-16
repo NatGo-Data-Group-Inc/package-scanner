@@ -190,14 +190,16 @@ class Scanner:
             counter = context.Value("q", 0)
             with ProcessPoolExecutor(self.jobs, mp_context=context, initializer=_start_worker,
                                      initargs=(self.policy, self.limits, self.workdir, counter)) as pool:
-                running = {pool.submit(_process_in_worker, item): item for item in items}
-                while running:
+                todo, running = list(reversed(items)), {}
+                while todo or running:
+                    while todo and len(running) < self.jobs * 4:     # an archive can hold hundreds of thousands of files
+                        item = todo.pop()
+                        running[pool.submit(_process_in_worker, item)] = item
                     finished, _ = wait(running, return_when=FIRST_COMPLETED)
                     for future in finished:
                         item = running.pop(future)
                         done[item.display] = future.result()
-                        for child in done[item.display][1]:
-                            running[pool.submit(_process_in_worker, child)] = child
+                        todo.extend(reversed(done[item.display][1]))
         stack = list(reversed(items))
         while stack:
             item = stack.pop()

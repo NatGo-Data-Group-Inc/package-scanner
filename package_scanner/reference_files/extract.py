@@ -25,7 +25,7 @@ CHUNK = 8 * 1024 * 1024
 @dataclass
 class Limits:
     max_depth: int = 5                       # archives inside archives
-    max_members: int = 200_000               # files per archive
+    max_members: int = 2_000_000             # entries per archive (GTDB's genome archive has over 200,000)
     max_total_bytes: int = 2 * 1024 ** 4     # 2 TiB unpacked per submission
     max_ratio: float = 200.0                 # unpacked / packed for any one member
 

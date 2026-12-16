@@ -27,7 +27,7 @@ archives.
 2. **Safe unpacking.** zip, tar (plain, gz, bz2, xz, Unix compress `.Z`) and single gz/bz2/xz/Z files
    are unpacked recursively. Members are streamed with a running byte count, so
    archives that lie about their sizes still stop at the limits (depth 5,
-   200,000 members, ratio 200:1, 2 TiB total by default). Absolute or `../`
+   2,000,000 members, ratio 200:1, 2 TiB total by default). Absolute or `../`
    paths, links, devices and encrypted members are refused and reported.
    7z, RAR and zstd are not unpacked and are reported as unchecked. `.Z` is
    read by streaming through `gzip -dc` (Python has no LZW decoder); without
