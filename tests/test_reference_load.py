@@ -300,6 +300,16 @@ class LoadTest(unittest.TestCase):
         self.sources = self.unpacking_source()
         self.assertEqual(self.run_load("2026-12")["totals"]["held"], 1)
 
+    def test_empty_file_is_noted_inside_an_archive_but_held_as_a_download(self):
+        (self.site / "files" / "set.tar.gz").write_bytes(tar_gz({"a.tsv": b"", "b.fa": b">g\nACGT\n"}))
+        (self.site / "files" / "nothing.tsv").write_bytes(b"")
+        self.sources = fetch.load_sources(json.dumps({"sources": [
+            {"id": "x", "type": "file", "urls": [f"{self.server.url}/files/{n}" for n in ("set.tar.gz", "nothing.tsv")], "dest": "x"}]}))
+        self.run_load("2026-12")
+        loads = self.data / "loads" / "2026-12"
+        self.assertTrue((loads / "data" / "x" / "set.tar.gz").exists())
+        self.assertTrue((loads / "held" / "x" / "nothing.tsv").exists())
+
     def test_only_the_named_archives_are_unpacked(self):
         tax = self.site / "pub" / "taxonomy"
         data = tar_gz({"genes.fsa": b">g\nACGT\n", "INSTALL.py": b"#!/usr/bin/env python3\nprint()\n"})

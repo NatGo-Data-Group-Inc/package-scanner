@@ -707,6 +707,17 @@ class DatabaseFormats(unittest.TestCase):
         self.family({"a.hmm.h3i": index, "a.hmm.h3m": b"".join(models), "a.hmm.h3f": f + b"\1" * 40 + f + f + b"\2" * 30 + f,
                      "a.hmm.h3p": p + b"\1" * 40 + p + p + b"\2" * 30 + p}, "hmmer")
 
+    def test_protein_that_reads_like_a_key_id(self):
+        path = self.tmp / "complete.1.genomic.gbff"
+        record = b"LOCUS       NZ_1  100 bp DNA\n     /translation=\"MK\n                     %s\"\n//\n"
+        for text, expected in ((b"ASIADRARQRLDVLKSASEV", 0), (b"AKIAIOSFODNN7EXAMPLE", 1)):
+            path.write_bytes(record % text)
+            found = identify(path)
+            self.assertEqual(found.kind, "genbank")
+            result = checks.CheckResult()
+            checks.check_secrets(path, found, result, path.stat().st_size)
+            self.assertEqual(len(result.findings), expected)
+
     def test_skani_sketches(self):
         settings = struct.pack("<3Q", 125, 15, 1000)
         named = lambda name: struct.pack("<Q", len(name)) + name
@@ -720,7 +731,7 @@ class DatabaseFormats(unittest.TestCase):
         self.family({"index.db": index, "sketches.db": b"".join(sketches), "markers.bin": markers}, "skani")
 
     def test_ncbi_binary_records(self):
-        data = b"\x30\x80\xa0\x80\x0a\x01\x05\x00\x00\xa1\x80\x1a\x82\x00\x03abc\x09\x02\x000\x00\x00\x00\x00"
+        data = b"\x30\x80\xa0\x80\x0a\x01\x05\x00\x00\xa7\x80\x41\x04MPKP\x00\x00\xa1\x80\x1a\x82\x00\x03abc\x09\x02\x000\x00\x00\x00\x00"
         self.check("complete.1.bna", data, "ncbi-asn1")
         for name, broken in {"cut short": data[:-2], "runs past the end": data.replace(b"\x82\x00\x03", b"\x82\x09\x03"),
                              "unknown tag": data.replace(b"\x0a\x01", b"\x0e\x01")}.items():

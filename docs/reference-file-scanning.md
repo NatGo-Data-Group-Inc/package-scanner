@@ -55,7 +55,7 @@ archives.
 | PDF active content | pdf | `PDF_ACTIVE_CONTENT` (JavaScript, OpenAction, Launch, EmbeddedFile ...), `PDF_ENCRYPTED` |
 | Formula injection | csv, tsv (also gzipped) | `CSV_FORMULA` (review): cells starting `=`, `+`, `-`, `@` that contain a function call, a DDE link (`\|`) or an outside reference (`!`). `FORMULA_LIKE_TEXT` (info): cells that start that way but cannot run anything, such as phone numbers. Numbers and cells of only `+`/`-` are ignored |
 | Source checksums | every submitted file named in a published checksum file | `SOURCE_CHECKSUM_MISMATCH` (blocks) |
-| Secrets | text, tabular and code files up to 20 GiB; not genomic data | `SECRET` (private keys, AWS keys, tokens, password assignments) |
+| Secrets | text, tabular and code files up to 20 GiB; not genomic data | `SECRET` (private keys, AWS keys, tokens, password assignments). In GenBank records an AWS key ID must contain a digit, because protein sequences in capitals can otherwise look like one |
 | Allowed types | every file | `TYPE_NOT_ALLOWED` for kinds not on the allow list |
 | Archives | every archive | `ARCHIVE_TRAVERSAL`, `ARCHIVE_LINK`, `ARCHIVE_SPECIAL`, `ARCHIVE_ENCRYPTED`, `ARCHIVE_LIMIT`, `ARCHIVE_CORRUPT`, `ARCHIVE_UNSUPPORTED` |
 

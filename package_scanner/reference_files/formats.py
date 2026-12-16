@@ -378,7 +378,8 @@ def _skani(path: Path, size: int) -> str | None:
         return label if _names_all_present(data, [name for name, _, _ in entries]) else None
 
 
-ASN1_PRIMITIVE = {0x01, 0x02, 0x04, 0x05, 0x09, 0x0A, 0x0C, 0x16, 0x17, 0x18, 0x1A}
+ASN1_PRIMITIVE = {0x01, 0x02, 0x04, 0x05, 0x09, 0x0A, 0x0C, 0x16, 0x17, 0x18, 0x1A,
+                  0x41}         # NCBI's own type for stored protein text
 
 
 def _ncbi_asn1(path: Path, head: bytes, size: int, limit: int = 1_000_000) -> str | None:

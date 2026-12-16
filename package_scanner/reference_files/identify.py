@@ -36,7 +36,7 @@ EXPECTED_EXTENSIONS = {
     "xlsx": {".xlsx", ".xlsm"}, "docx": {".docx", ".docm"}, "pptx": {".pptx", ".pptm"}, "ole2": {".xls", ".doc", ".ppt", ".msi"},
     "zip": {".zip"}, "tar": {".tar"}, "gzip": {".gz", ".tgz", ".bgz"}, "compress": {".z", ".taz"}, "bzip2": {".bz2", ".tbz2"}, "xz": {".xz", ".txz"},
     "pickle": {".pkl", ".pickle"}, "kraken2": {".k2d"}, "diamond": {".dmnd"},
-    "bowtie2": {".bt2", ".bt2l"}, "hmmer": {".h3i", ".h3m", ".h3f", ".h3p"}, "ncbi-asn1": {".bna"},
+    "genbank": {".gbff", ".gpff", ".gbk"}, "bowtie2": {".bt2", ".bt2l"}, "hmmer": {".h3i", ".h3m", ".h3f", ".h3p"}, "ncbi-asn1": {".bna"},
     "png": {".png"}, "jpeg": {".jpg", ".jpeg"}, "gif": {".gif"}, "tiff": {".tif", ".tiff"},
 }
 EXTENSION_KINDS = {ext: kind for kind, exts in EXPECTED_EXTENSIONS.items() for ext in exts}
@@ -119,6 +119,8 @@ def _text_kind(head: bytes, path: Path) -> tuple[str, str] | None:
         return "html", "text"
     if stripped.startswith("##fileformat=VCF"):
         return "vcf", "genomic"
+    if stripped.startswith("LOCUS       "):
+        return "genbank", "text"
     if stripped.startswith(">") and ext not in {".csv", ".tsv", ".txt"}:
         return "fasta", "genomic"
     lines = stripped.splitlines()
