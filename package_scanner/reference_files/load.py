@@ -258,6 +258,8 @@ class Load:
         for f in batch:
             rel = (Path(source.dest) / f.remote.rel).as_posix()
             archive = batch_dir / rel
+            if not any(fnmatch.fnmatch(f.remote.rel, g) or fnmatch.fnmatch(archive.name, g) for g in source.unpack):
+                continue
             ft = identify(archive)
             if ft.kind not in {"zip", "tar"}:
                 continue

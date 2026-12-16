@@ -300,6 +300,40 @@ class LoadTest(unittest.TestCase):
         self.sources = self.unpacking_source()
         self.assertEqual(self.run_load("2026-12")["totals"]["held"], 1)
 
+    def test_only_the_named_archives_are_unpacked(self):
+        tax = self.site / "pub" / "taxonomy"
+        data = tar_gz({"genes.fsa": b">g\nACGT\n", "INSTALL.py": b"#!/usr/bin/env python3\nprint()\n"})
+        (tax / "toolkit.tar.gz").write_bytes(data)
+        urls = [f"{self.server.url}/pub/taxonomy/{name}" for name in ("taxdump.tar.gz", "toolkit.tar.gz")]
+        self.sources = fetch.load_sources(json.dumps({"sources": [
+            {"id": "db", "type": "file", "urls": urls, "dest": "db", "unpack": ["toolkit*.tar.gz"], "leave_out": ["*.py"]}]}))
+        self.assertEqual(self.run_load("2026-12")["verdict"], "PASS")
+        out = self.data / "loads" / "2026-12" / "data" / "db"
+        self.assertTrue((out / "taxdump.tar.gz").is_file())
+        self.assertEqual([p.name for p in (out / "toolkit.tar.gz.unpacked").iterdir()], ["genes.fsa"])
+
+    def test_checksums_kept_in_another_folder(self):
+        data = (self.site / "files" / "AMR_CDS.fa").read_bytes()
+        catalog = self.site / "pub" / "release-catalog"
+        catalog.mkdir()
+        listing = catalog / "release238.files.installed"
+        def source(pattern):
+            return fetch.load_sources(json.dumps({"sources": [{
+                "id": "refseq", "type": "file", "url": f"{self.server.url}/files/AMR_CDS.fa", "dest": "refseq",
+                "checksums": [f"{self.server.url}/pub/release-catalog/{pattern}"]}]}))
+        listing.write_text(f"{hashlib.md5(data).hexdigest()}\tAMR_CDS.fa\n")
+        self.sources = source("release*.files.installed")
+        self.assertEqual(self.run_load("2026-12")["verdict"], "PASS")
+        with open(next((self.evidence / "2026-12" / "refseq").rglob("source-verification.csv"))) as handle:
+            statuses = {r["path"]: r["status"] for r in csv.DictReader(handle)}
+        self.assertEqual(statuses["refseq/AMR_CDS.fa"], "MATCH")
+        self.sources = source("nothing*.files.installed")
+        self.assertEqual(self.run_load("2027-01")["fetch_errors"], 1)      # a missing catalog is never silent
+        (self.data / "state" / "refseq.json").unlink()
+        listing.write_text("0" * 32 + "\tAMR_CDS.fa\n")
+        self.sources = source("release*.files.installed")
+        self.assertEqual(self.run_load("2027-02")["verdict"], "FAIL")
+
     def test_archive_that_fails_its_checksum_is_never_unpacked(self):
         (self.site / "pub" / "taxonomy" / "taxdump.tar.gz.md5").write_text("0" * 32 + "  taxdump.tar.gz\n")
         self.sources = self.unpacking_source()

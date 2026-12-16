@@ -207,7 +207,7 @@ class FullScan(unittest.TestCase):
             "links.xlsx": {"OFFICE_EXTERNAL_LINK"},
             "report.pdf": {"PDF_ACTIVE_CONTENT"},
             "program.csv": {"EXECUTABLE", "TYPE_MISMATCH"},
-            "model.pkl": {"PICKLE_DATA_ONLY"},
+            "model.pkl": {"PICKLE_NO_REFERENCES"},
             "eicar.txt": {"MALWARE_DETECTED"},
             "blob.bin": {"TYPE_NOT_ALLOWED"},
             "evil.tar": {"ARCHIVE_TRAVERSAL", "ARCHIVE_LINK"},
@@ -666,6 +666,69 @@ class DatabaseFormats(unittest.TestCase):
         self.check("db.nos", struct.pack("<3Q", 2, 4, len(strings)) + strings, "blastdb")
         self.check("db.pos", struct.pack("<3Q", 2, 4, 7) + strings, "blastdb")
 
+    def family(self, files: dict[str, bytes], kind: str):
+        """Files that vouch for each other: all recognised together, none once any one of them has bytes added."""
+        for name, data in files.items():
+            (self.tmp / name).write_bytes(data)
+        for name in files:
+            found = identify(self.tmp / name)
+            self.assertEqual((name, found.kind), (name, kind))
+            self.assertIsNone(extension_mismatch(self.tmp / name, found))
+        for name, data in files.items():
+            (self.tmp / name).write_bytes(data + ELF)
+            self.assertEqual((name, identify(self.tmp / name).kind), (name, "unknown"))
+            (self.tmp / name).write_bytes(data)
+
+    def test_bowtie2_index(self):
+        for ext, word, width in (("bt2", "I", 4), ("bt2l", "Q", 8)):
+            with self.subTest(ext=ext):
+                length, line_rate, off_rate, ftab = 1000, 6, 4, 2
+                side = 1 << line_rate
+                usable = side - 4 * width
+                first = (struct.pack(f"<i{word}5i{word}", 1, length, line_rate, 1, off_rate, ftab, 0, 2)
+                         + struct.pack(f"<2{word}", 600, 400) + struct.pack(f"<{word}", 2) + bytes(6 * width)
+                         + b"\xe4" * (-(-(length // 4 + 1) // usable) * side)
+                         + bytes(width * (1 + 5 + (1 << (2 * ftab)) + 1 + 2 * ftab)) + b"gene1\ngene2\n\0")
+                second = struct.pack("<i", 1) + bytes(((length + 1 + 15) >> off_rate) * width)
+                third = struct.pack(f"<i{word}", 1, 2) + struct.pack(f"<{word}{word}B", 0, 600, 1) + struct.pack(f"<{word}{word}B", 0, 400, 1)
+                self.family({f"db.1.{ext}": first, f"db.2.{ext}": second, f"db.3.{ext}": third, f"db.4.{ext}": b"\xe4\x00\x1b\x93\x07" * 50,
+                             f"db.rev.1.{ext}": first, f"db.rev.2.{ext}": second}, "bowtie2")
+
+    def test_hmmer_pressed_library(self):
+        def model(name: bytes, length: int) -> bytes:
+            text = lambda s: struct.pack("<i", len(s) + 1) + s + b"\0"
+            return (b"\xba\xed\xed\xe8" + struct.pack("<3i", (1 << 9) | (1 << 16) | (1 << 8) | (1 << 14), length, 3)
+                    + bytes((length * 20 + (length + 1) * 27) * 4) + text(name) + text(b"PF1") + bytes(length + 2)
+                    + text(b"[HMM]") + bytes(12) + text(b"today") + bytes((length + 1) * 4 + 4 + 48 + 80))
+        models = [model(b"one", 5), model(b"two", 9)]
+        keys = b"".join(struct.pack(">4sHQQQ", name, 0, at, 0, 0) for name, at in ((b"one", 0), (b"two", len(models[0]))))
+        index = struct.pack(">IIIHQQ6I3Q", 0xD3D3C9B3, 0, 8, 1, 2, 0, 8, 4, 0, 24, 30, 4, 78, 102, 162) + bytes(24) + keys
+        f, p = b"\xf3\xe6\xe6\xb3", b"\xf3\xf0\xe6\xb3"
+        self.family({"a.hmm.h3i": index, "a.hmm.h3m": b"".join(models), "a.hmm.h3f": f + b"\1" * 40 + f + f + b"\2" * 30 + f,
+                     "a.hmm.h3p": p + b"\1" * 40 + p + p + b"\2" * 30 + p}, "hmmer")
+
+    def test_skani_sketches(self):
+        settings = struct.pack("<3Q", 125, 15, 1000)
+        named = lambda name: struct.pack("<Q", len(name)) + name
+        names = [b"/db/g1.fna.gz", b"/db/g2.fna.gz"]
+        sketches = [settings + named(n) + b"\x99" * 50 for n in names]
+        index, at = struct.pack("<Q", 2), 0
+        for name, sketch in zip(names, sketches):
+            index += named(name) + struct.pack("<QQ", at, len(sketch))
+            at += len(sketch)
+        markers = settings + b"".join(named(n) + b"\x98" * 20 for n in names) + struct.pack("<3Q", 125, 125, 15) + bytes(10)
+        self.family({"index.db": index, "sketches.db": b"".join(sketches), "markers.bin": markers}, "skani")
+
+    def test_ncbi_binary_records(self):
+        data = b"\x30\x80\xa0\x80\x0a\x01\x05\x00\x00\xa1\x80\x1a\x82\x00\x03abc\x09\x02\x000\x00\x00\x00\x00"
+        self.check("complete.1.bna", data, "ncbi-asn1")
+        for name, broken in {"cut short": data[:-2], "runs past the end": data.replace(b"\x82\x00\x03", b"\x82\x09\x03"),
+                             "unknown tag": data.replace(b"\x0a\x01", b"\x0e\x01")}.items():
+            with self.subTest(name=name):
+                path = self.tmp / "bad.bna"
+                path.write_bytes(broken)
+                self.assertEqual(identify(path).kind, "unknown")
+
 
 class PickleInspection(unittest.TestCase):
     """A pickle's references are read from its instructions, never by loading it."""
@@ -690,6 +753,13 @@ class PickleInspection(unittest.TestCase):
             with self.subTest(protocol=protocol):
                 found = self.finding(pickle.dumps([OrderedDict(a=1), OrderedDict(b="x")], protocol=protocol))
                 self.assertEqual(found.code, "PICKLE_DATA_ONLY")
+
+    def test_no_references_at_all(self):
+        data = {"taxonomy": {"k__A|p__B": ("1|2", 3.5, None, True)}, "markers": ["x", {"len": 10}]}
+        for protocol in (2, 4):
+            found = self.finding(pickle.dumps(data, protocol=protocol))
+            self.assertEqual(found.code, "PICKLE_NO_REFERENCES")
+            self.assertEqual(Policy().action(found.code), "info")
 
     def test_a_command_is_named_and_blocked(self):
         class Evil:

@@ -20,6 +20,7 @@ DEFAULT_ACTIONS = {
     "EXECUTABLE": "block",
     "PICKLE": "block",
     "PICKLE_DATA_ONLY": "review",
+    "PICKLE_NO_REFERENCES": "info",   # built only from numbers, text and collections: nothing to call
     "FORMULA_LIKE_TEXT": "info",      # no function call, DDE link or outside reference
     "OFFICE_MACROS": "block",
     "ARCHIVE_TRAVERSAL": "block",
@@ -49,7 +50,7 @@ DEFAULT_ACTIONS = {
 
 DEFAULT_ALLOWED_KINDS = sorted({
     "text", "csv", "tsv", "json", "fasta", "fastq", "vcf", "bam", "cram", "hdf5", "parquet", "sqlite",
-    "kraken2", "diamond", "blastdb", "lmdb",      # only when their internal structure checks out (formats.py)
+    "kraken2", "diamond", "blastdb", "lmdb", "bowtie2", "hmmer", "skani", "ncbi-asn1",      # only when their internal structure checks out (formats.py)
     "pdf", "xlsx", "docx", "pptx", "png", "jpeg", "gif", "tiff", "empty",
 })
 

@@ -36,7 +36,7 @@ archives.
    covering archives, OOXML and legacy Office, PDF, ELF/PE/Mach-O executables,
    scripts, Python pickle and PyTorch checkpoints, FASTA, FASTQ, VCF, BAM (also
    inside BGZF), CRAM, HDF5, Parquet, SQLite, images, HTML, JSON and CSV/TSV.
-   Kraken2, DIAMOND, BLAST and LMDB database files are recognised only when the
+   Kraken2, DIAMOND, BLAST, LMDB, Bowtie 2, HMMER, skani and NCBI `.bna` files are recognised only when the
    counts and offsets inside them agree with the size of the file or its
    companion files (`formats.py`); anything else stays `unknown`. A
    known extension on different content is a `TYPE_MISMATCH`. This catches the
@@ -49,7 +49,7 @@ archives.
 | Check | Applies to | Finding codes |
 |---|---|---|
 | Malware (ClamAV, one pass over everything unpacked, then in pieces for anything over its limits) | all files | `MALWARE_DETECTED`; `MALWARE_NOT_SCANNED` when ClamAV is missing or any part of a file could not be scanned |
-| Code-bearing types | executables, scripts, pickle, PyTorch checkpoints | `EXECUTABLE`, `SCRIPT`, `PICKLE`, `PICKLE_DATA_ONLY` |
+| Code-bearing types | executables, scripts, pickle, PyTorch checkpoints | `EXECUTABLE`, `SCRIPT`, `PICKLE`, `PICKLE_DATA_ONLY`, `PICKLE_NO_REFERENCES` |
 | Office (OOXML) | xlsx/xlsm, docx, pptx | `OFFICE_MACROS`, `OFFICE_EXTERNAL_LINK`, `OFFICE_EMBEDDED_OBJECT`, `OFFICE_REMOTE_TEMPLATE`, `OFFICE_DDE` |
 | Office (legacy) | xls, doc, ppt (needs `oletools`) | `OFFICE_MACROS`; `LEGACY_OFFICE_UNCHECKED` without oletools |
 | PDF active content | pdf | `PDF_ACTIVE_CONTENT` (JavaScript, OpenAction, Launch, EmbeddedFile ...), `PDF_ENCRYPTED` |
@@ -131,9 +131,11 @@ are used only for data files, where such signatures do not apply in practice.
 
 Loading a pickle can run code, so it is never loaded. The scanner reads the
 pickle's instructions and lists every class or function it refers to.
+`PICKLE_NO_REFERENCES` (info) means it refers to none at all, only numbers, text
+and collections, so loading it cannot run anything.
 `PICKLE_DATA_ONLY` (review) means only plain data types such as numpy arrays and
 dictionaries; `PICKLE` (blocks) means anything else, or a reference that cannot
-be read for certain. Both list the references in `findings.csv`.
+be read for certain. The last two list the references in `findings.csv`.
 
 ## Approved-source loads (AWS)
 
@@ -172,8 +174,13 @@ Exit status: 0 PASS, 3 REVIEW (files held), 4 FAIL, 5 some downloads failed
 `--plan` lists what a load would fetch and roughly how big it is, without
 downloading. Use it to scope a new source.
 
+A source whose checksums live in another folder names them in `checksums`, and
+the file name may hold a `*`. RefSeq does this: its catalog is
+`.../refseq/release/release-catalog/release*.files.installed`.
+
 A source with `"unpack": true` is published as the files inside its archives
-instead of the archives. `"leave_out": ["*.py", "*.sh"]` then drops files nobody
+instead of the archives. A list such as `"unpack": ["gtdbtk_*.tar.gz"]` does
+this only for the archives it names. `"leave_out": ["*.py", "*.sh"]` then drops files nobody
 needs on the MIP, such as a database's install scripts. Each dropped file is
 listed in `left-out.csv` with its SHA-256, its archive's SHA-256 and the rule
 that matched. An archive that does not unpack cleanly, or fails its checksum, is

@@ -114,8 +114,11 @@ def check_pickle(path: Path, ft: FileType, result: CheckResult) -> None:
         listed = outside[:PICKLE_REFERENCES_LISTED] + sorted(set(problems))
         result.findings.append(Finding("PICKLE", f"serialized Python objects that can run code when loaded ({ft.detail})",
                                        "refers to: " + "; ".join(listed)))
+    elif not references:
+        result.findings.append(Finding("PICKLE_NO_REFERENCES", f"{ft.detail}; every instruction read without loading it: "
+                                       "refers to no class or function, so loading it cannot run anything"))
     else:
-        used = ", ".join(r.replace(" ", ".") for r in sorted(references)) or "nothing"
+        used = ", ".join(r.replace(" ", ".") for r in sorted(references))
         result.findings.append(Finding("PICKLE_DATA_ONLY", f"{ft.detail}; inspected without loading it: plain data only",
                                        f"refers to: {used}"))
 
