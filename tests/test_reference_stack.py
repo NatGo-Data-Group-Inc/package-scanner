@@ -32,7 +32,7 @@ class Image(unittest.TestCase):
 class Stack(unittest.TestCase):
     def test_worker_scales_to_zero_when_idle(self):
         self.assertIn("MinSize: '0'", TEMPLATE)
-        self.assertIn("DesiredCapacity: '0'", TEMPLATE)
+        self.assertNotRegex(TEMPLATE, r"(?m)^\s+DesiredCapacity:")      # an update would shut off running loads
         self.assertIn("MaxSize: !Ref MaxWorkers", TEMPLATE)
 
     def test_idle_worker_removes_itself_and_only_from_its_own_group(self):
