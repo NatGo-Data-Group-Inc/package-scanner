@@ -20,12 +20,13 @@ INSTANCE_TYPE="m7i.4xlarge"
 TASK_CPU="15360"
 TASK_MEMORY_MIB="57344"
 DATA_VOLUME_GIB="2000"
+MAX_WORKERS="3"
 LOCK_TOKEN="dev-lock-20260306"
 
 usage() {
   sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
   echo "Options: --region --profile --expected-account-id --stack-name --environment-name --image-tag"
-  echo "         --instance-type --task-cpu --task-memory-mib --data-volume-gib --deployment-lock-token"
+  echo "         --instance-type --task-cpu --task-memory-mib --data-volume-gib --max-workers --deployment-lock-token"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --task-cpu) TASK_CPU="$2"; shift 2 ;;
     --task-memory-mib) TASK_MEMORY_MIB="$2"; shift 2 ;;
     --data-volume-gib) DATA_VOLUME_GIB="$2"; shift 2 ;;
+    --max-workers) MAX_WORKERS="$2"; shift 2 ;;
     --deployment-lock-token) LOCK_TOKEN="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -86,6 +88,7 @@ echo "Deploying ${STACK_NAME} (account ${ACCOUNT}, ${REGION}), image tag ${IMAGE
     "TaskCpu=${TASK_CPU}" \
     "TaskMemoryMiB=${TASK_MEMORY_MIB}" \
     "DataVolumeSizeGiB=${DATA_VOLUME_GIB}" \
+    "MaxWorkers=${MAX_WORKERS}" \
     "ImageTag=${IMAGE_TAG}" \
   --tags \
     "Project=package_scanner" \
