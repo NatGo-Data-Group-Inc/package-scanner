@@ -4,21 +4,27 @@
 # no local Docker needed. Runs as an ECS task on the reference worker, with the
 # worker's large data volume mounted at /data.
 #
-# ClamAV comes from Debian bookworm (security-updated; not pinned to an exact
-# package version, because Debian drops superseded builds from its mirrors).
-# Its signatures are refreshed by freshclam at the start of every task, and the
+# Amazon Linux 2023, the same system the worker runs. The digest fixes the package
+# repository to that release, so a rebuild installs the same versions; move to a newer
+# digest to pick up security updates, including ClamAV's.
+# ClamAV's signatures are refreshed by freshclam at the start of every task, and the
 # engine and signature versions are recorded in each load's evidence.
-FROM public.ecr.aws/docker/library/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:e21d9648cbc2158506b0f7568656266afcdc76d9cc2d122b4161ac5f3c549f89
 
 ARG AWSCLI_VERSION=1.46.3
 ARG OLETOOLS_VERSION=0.60.2
+ENV PATH=/opt/venv/bin:$PATH
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends clamav clamav-freshclam ca-certificates gzip unzip \
- && rm -rf /var/lib/apt/lists/* \
+# pip is only needed to build, so it is removed from the finished image.
+RUN dnf install -y --setopt=install_weak_deps=False clamav1.4 clamav1.4-freshclam python3.12 python3.12-pip gzip unzip \
+ && python3.12 -m venv /opt/venv \
  && pip install --no-cache-dir "awscli==${AWSCLI_VERSION}" "oletools==${OLETOOLS_VERSION}" \
- && mkdir -p /var/lib/clamav /data \
- && chown -R clamav:clamav /var/lib/clamav
+ && pip uninstall -y pip \
+ && dnf remove -y python3.12-pip \
+ && dnf clean all \
+ && rm -rf /var/cache/dnf \
+ && mkdir -p /data \
+ && clamscan --version && freshclam --version && aws --version && python3 --version
 
 COPY package_scanner/__init__.py /opt/package-scanner/package_scanner/__init__.py
 COPY package_scanner/governance.py /opt/package-scanner/package_scanner/governance.py

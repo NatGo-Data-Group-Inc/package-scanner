@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Start a reference-file load on the reference worker and, by default, wait for
-# it and scale the worker back to zero afterwards.
+# Start a reference-file load on its own worker and, by default, wait for it.
+# The worker switches itself off after the load, whether or not anyone is waiting.
+# Run it again with another load id to use a second worker at the same time; give
+# each load different sources (--only), because a source keeps one state file.
 #
 #   scripts/start-reference-load.sh --profile <profile> --sources <sources.json> --load-id 2026-12 \
 #       [--only id1,id2] [--batch-gib 200] [--no-wait] [--stack-name cyber-scanner-dev-reference-ecs]
@@ -56,20 +58,33 @@ SOURCES_URI="s3://${BUCKET}/sources/${LOAD_ID}.json"
 "${AWS[@]}" s3 cp "${SOURCES}" "${SOURCES_URI}" --only-show-errors
 echo "Source list: ${SOURCES_URI}"
 
-scale() {
-  "${AWS[@]}" autoscaling update-auto-scaling-group --auto-scaling-group-name "${ASG}" \
-    --min-size 0 --desired-capacity "$1"
+# A worker that is connected and has no load. Terminated workers stay listed for a while, disconnected.
+free_worker() {
+  local arns
+  arns=$("${AWS[@]}" ecs list-container-instances --cluster "${CLUSTER}" --status ACTIVE --query 'containerInstanceArns' --output text)
+  [[ -n "${arns}" && "${arns}" != "None" ]] || return 0
+  # shellcheck disable=SC2086
+  "${AWS[@]}" ecs describe-container-instances --cluster "${CLUSTER}" --container-instances ${arns} \
+    --query 'containerInstances[?agentConnected && runningTasksCount==`0` && pendingTasksCount==`0`].containerInstanceArn | [0]' --output text
 }
-echo "Starting the reference worker (${ASG})"
-scale 1
-for _ in $(seq 1 60); do
-  COUNT=$("${AWS[@]}" ecs list-container-instances --cluster "${CLUSTER}" --status ACTIVE --query 'length(containerInstanceArns)' --output text)
-  [[ "${COUNT}" -ge 1 ]] && break
-  sleep 15
-done
-if [[ "${COUNT}" -lt 1 ]]; then
-  echo "No worker registered with ${CLUSTER} after 15 minutes; scaling back to 0." >&2
-  scale 0
+WORKER="$(free_worker)"
+if [[ -z "${WORKER}" || "${WORKER}" == "None" ]]; then
+  read -r DESIRED MAX <<< "$("${AWS[@]}" autoscaling describe-auto-scaling-groups --auto-scaling-group-names "${ASG}" \
+    --query 'AutoScalingGroups[0].[DesiredCapacity,MaxSize]' --output text)"
+  if [[ "${DESIRED}" -ge "${MAX}" ]]; then
+    echo "All ${MAX} workers are busy. Wait for a load to finish, or deploy with a higher --max-workers." >&2
+    exit 1
+  fi
+  echo "Starting a worker (${ASG}: ${DESIRED} running, up to ${MAX})"
+  "${AWS[@]}" autoscaling set-desired-capacity --auto-scaling-group-name "${ASG}" --desired-capacity "$((DESIRED + 1))"
+  for _ in $(seq 1 60); do
+    sleep 15
+    WORKER="$(free_worker)"
+    [[ -n "${WORKER}" && "${WORKER}" != "None" ]] && break
+  done
+fi
+if [[ -z "${WORKER}" || "${WORKER}" == "None" ]]; then
+  echo "No free worker after 15 minutes. One that comes up later removes itself when idle." >&2
   exit 1
 fi
 
@@ -77,19 +92,17 @@ OVERRIDES=$(python3 -c "import json, sys; env = [{'name': k, 'value': v} for k, 
   [('SOURCES_URI', sys.argv[1]), ('LOAD_ID', sys.argv[2]), ('ONLY_SOURCES', sys.argv[3]), ('BATCH_GIB', sys.argv[4])] if v];
 print(json.dumps({'containerOverrides': [{'name': 'reference-scanner', 'environment': env}]}))" \
   "${SOURCES_URI}" "${LOAD_ID}" "${ONLY}" "${BATCH_GIB}")
-TASK_ARN=$("${AWS[@]}" ecs run-task --cluster "${CLUSTER}" --task-definition "${TASK_DEF}" --launch-type EC2 \
+TASK_ARN=$("${AWS[@]}" ecs start-task --cluster "${CLUSTER}" --task-definition "${TASK_DEF}" --container-instances "${WORKER}" \
   --overrides "${OVERRIDES}" --started-by "reference-load-${LOAD_ID}" --query 'tasks[0].taskArn' --output text)
 if [[ -z "${TASK_ARN}" || "${TASK_ARN}" == "None" ]]; then
-  echo "run-task did not start a task; scaling back to 0." >&2
-  scale 0
+  echo "The task did not start. The worker removes itself when idle." >&2
   exit 1
 fi
 TASK_ID="${TASK_ARN##*/}"
 echo "Task ${TASK_ID} started. Logs: ${LOG_GROUP}, stream reference/reference-scanner/${TASK_ID}"
 
 if [[ "${WAIT}" != "true" ]]; then
-  echo "Not waiting. When it finishes, scale the worker back down:"
-  echo "  aws --profile ${PROFILE} --region ${REGION} autoscaling update-auto-scaling-group --auto-scaling-group-name ${ASG} --min-size 0 --desired-capacity 0"
+  echo "Not waiting. The worker switches itself off when the load ends."
   exit 0
 fi
 
@@ -101,7 +114,6 @@ done
 EXIT_CODE=$("${AWS[@]}" ecs describe-tasks --cluster "${CLUSTER}" --tasks "${TASK_ARN}" --query 'tasks[0].containers[0].exitCode' --output text)
 REASON=$("${AWS[@]}" ecs describe-tasks --cluster "${CLUSTER}" --tasks "${TASK_ARN}" --query 'tasks[0].stoppedReason' --output text)
 echo "Task stopped: exit ${EXIT_CODE} (${REASON})"
-scale 0
-echo "Worker scaled back to 0."
+echo "The worker switches itself off in a few minutes."
 echo "Load summary: s3://${BUCKET}/loads/${LOAD_ID}/load-summary.json"
 [[ "${EXIT_CODE}" =~ ^[0-9]+$ ]] && exit "${EXIT_CODE}" || exit 1

@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Reference-file scanning: fetch public reference data from an approved source
-  list, scan it, and publish passing files plus evidence. One ECS-on-EC2 worker
-  with a large data volume (scaled to zero between loads), the task, a data
+  list, scan it, and publish passing files plus evidence. ECS-on-EC2 workers
+  with a large data volume (none between loads; each switches itself off), the task, a data
   bucket for loads and state, and a CodeBuild project that builds the image.
 
 Parameters:
@@ -35,6 +35,17 @@ Parameters:
     MinValue: 200
     MaxValue: 16000
     Description: Scratch for one batch plus its unpacked contents; deleted with the instance
+  MaxWorkers:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 6
+    Description: Most loads that can run at once, one per worker
+  IdleMinutes:
+    Type: Number
+    Default: 10
+    MinValue: 5
+    Description: A worker with no load for this long removes itself
   ImageTag:
     Type: String
     Description: Immutable image tag the task runs (the git commit the image was built from)
@@ -109,6 +120,14 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: RemoveSelfWhenIdle
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: autoscaling:TerminateInstanceInAutoScalingGroup
+                Resource: !Sub 'arn:aws:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${EnvironmentName}-reference-linux-amd64'
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -206,12 +225,31 @@ Resources:
             echo "ECS_ENABLE_TASK_IAM_ROLE=true" >> /etc/ecs/ecs.config
             echo "ECS_IMAGE_PULL_BEHAVIOR=always" >> /etc/ecs/ecs.config
 
+            # Remove this worker, and lower the group's desired count with it, once it has had
+            # no load for a while. Nobody has to be connected when a load ends.
+            cat > /usr/local/bin/reference-idle-off.sh <<'SCRIPT'
+            #!/bin/bash
+            idle=0
+            while sleep 60; do
+              names=$(docker ps --format '{{.Names}}') || continue
+              if grep -q reference-scanner <<< "$names"; then idle=0; continue; fi
+              idle=$((idle + 1))
+              [ "$idle" -lt ${IdleMinutes} ] && continue
+              token=$(curl -s -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token)
+              id=$(curl -s -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+              aws autoscaling terminate-instance-in-auto-scaling-group --region ${AWS::Region} \
+                --instance-id "$id" --should-decrement-desired-capacity
+            done
+            SCRIPT
+            chmod 755 /usr/local/bin/reference-idle-off.sh
+            systemd-run --unit=reference-idle-off --property=Restart=always /usr/local/bin/reference-idle-off.sh
+
   AutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
     Properties:
       AutoScalingGroupName: !Sub '${EnvironmentName}-reference-linux-amd64'
       MinSize: '0'
-      MaxSize: '1'
+      MaxSize: !Ref MaxWorkers
       DesiredCapacity: '0'
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:

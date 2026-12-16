@@ -192,9 +192,13 @@ approved source with a checksum match.
 
 ### AWS resources (`deployment/cfn/reference-ecs-stack.yaml`)
 
-One ECS-on-EC2 worker (m7i.4xlarge by default: 16 processors, 64 GB) with an encrypted 2 TB gp3 data
-volume at `/data`, deleted with the instance. The auto-scaling group sits at 0
-between loads. Also: the task definition (pinned image tag), a private
+Up to three ECS-on-EC2 workers (`--max-workers`; m7i.4xlarge by default: 16
+processors, 64 GB), each with an encrypted 2 TB gp3 data volume at `/data`,
+deleted with the instance. There are none between loads: each load gets its own
+worker, which removes itself after 10 idle minutes, so nothing has to stay
+connected while a load runs. To run loads side by side, start each with its own
+`--load-id` and different sources (`--only`); a large source can be split into
+several entries with different `include` patterns. Also: the task definition (pinned image tag), a private
 TLS-only data bucket (retained if the stack is deleted), an immutable-tag ECR
 repository, a log group, and a CodeBuild project that builds the image from
 `git archive HEAD`. The task role can write only to the data bucket and to
@@ -206,7 +210,7 @@ P=AdministratorAccess-807497180525
 scripts/deploy-reference-ecs-cfn.sh --profile $P --expected-account-id 807497180525 --image-tag $(git rev-parse --short=7 HEAD)
 # 2. build and push that commit's image in CodeBuild (no local Docker)
 scripts/build-reference-image.sh --profile $P
-# 3. run a load; waits, then scales the worker back to 0
+# 3. run a load (--no-wait returns at once); the worker switches itself off afterwards
 scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 2026-12 [--only id1,id2]
 ```
 
@@ -219,12 +223,10 @@ scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 20
 - The final approved source list: the revised list (28 sources) is pending Cyber
   approval; GenBank is still to come. VFDB sits behind an anti-bot firewall and
   cannot be fetched automatically.
-- A schedule for monthly loads (today they are started by hand), and the
-  worker scaling itself down when a load ends without anyone waiting on it.
+- A schedule for monthly loads (today they are started by hand).
 - NCBI GenBank genomes: a recursive listing of genomes/all/GCA is millions of
   folders; enumerating from assembly_summary_genbank.txt would be faster.
 - Cyber's view on scanning in pieces, and on `PICKLE_DATA_ONLY` files.
-- Database formats not yet recognised: bowtie2 indexes, GTDB sketches.
 - ClamAV and `oletools` in the scan image; offline signature database updates
   for the MIP.
 - Wiring into the pipeline: its own container image and ECS task with large
