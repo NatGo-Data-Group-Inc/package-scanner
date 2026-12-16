@@ -53,7 +53,7 @@ archives.
 | Office (OOXML) | xlsx/xlsm, docx, pptx | `OFFICE_MACROS`, `OFFICE_EXTERNAL_LINK`, `OFFICE_EMBEDDED_OBJECT`, `OFFICE_REMOTE_TEMPLATE`, `OFFICE_DDE` |
 | Office (legacy) | xls, doc, ppt (needs `oletools`) | `OFFICE_MACROS`; `LEGACY_OFFICE_UNCHECKED` without oletools |
 | PDF active content | pdf | `PDF_ACTIVE_CONTENT` (JavaScript, OpenAction, Launch, EmbeddedFile ...), `PDF_ENCRYPTED` |
-| Formula injection | csv, tsv (also gzipped) | `CSV_FORMULA` (cells starting `=`, `+`, `-`, `@` that are not numbers; cells of only `+`/`-`, such as DNA strand columns, are ignored) |
+| Formula injection | csv, tsv (also gzipped) | `CSV_FORMULA` (review): cells starting `=`, `+`, `-`, `@` that contain a function call, a DDE link (`\|`) or an outside reference (`!`). `FORMULA_LIKE_TEXT` (info): cells that start that way but cannot run anything, such as phone numbers. Numbers and cells of only `+`/`-` are ignored |
 | Source checksums | every submitted file named in a published checksum file | `SOURCE_CHECKSUM_MISMATCH` (blocks) |
 | Secrets | text, tabular and code files up to 20 GiB; not genomic data | `SECRET` (private keys, AWS keys, tokens, password assignments) |
 | Allowed types | every file | `TYPE_NOT_ALLOWED` for kinds not on the allow list |
@@ -149,6 +149,10 @@ Each load (`scripts/run-reference-load.py`, `package_scanner/reference_files/loa
 1. **Fetches only what changed** since the last load. The per-source state in
    `s3://<data-bucket>/state/<source>.json` records each file's index date and
    size, HTTP headers and SHA-256. Published checksum files are always fetched.
+   Several files download at once. A broken download continues where it stopped
+   if the source still has the same version. A file that differs from its
+   published checksum is downloaded again with that checksum, up to twice,
+   because sources replace files during a load; if it still differs, it is blocked.
 2. **Scans in batches** (`--batch-gib`, default 200) so a multi-terabyte source
    fits on one data volume. Checksum files are fetched first and copied into
    every batch they cover, so verification doesn't depend on batch boundaries.
@@ -167,6 +171,13 @@ Exit status: 0 PASS, 3 REVIEW (files held), 4 FAIL, 5 some downloads failed
 
 `--plan` lists what a load would fetch and roughly how big it is, without
 downloading. Use it to scope a new source.
+
+A source with `"unpack": true` is published as the files inside its archives
+instead of the archives. `"leave_out": ["*.py", "*.sh"]` then drops files nobody
+needs on the MIP, such as a database's install scripts. Each dropped file is
+listed in `left-out.csv` with its SHA-256, its archive's SHA-256 and the rule
+that matched. An archive that does not unpack cleanly, or fails its checksum, is
+never unpacked this way.
 
 A source can carry a `policy` override (`actions`, `allowed_kinds_add`) for
 decisions Cyber makes about that source, such as binary index files from an
