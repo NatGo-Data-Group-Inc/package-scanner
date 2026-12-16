@@ -46,9 +46,14 @@ from typing import Iterator
 
 from . import sources as checksum_sources
 
-CHUNK = 8 * 1024 * 1024
+READ_SIZE = 1024 * 1024        # small enough that a crawling connection is noticed
 USER_AGENT = "package-scanner-reference-fetch/1.0"
 INDEX_MAX_BYTES = 64 * 1024 * 1024
+# Big mirrors hand out some connections that crawl (NCBI: 25 MB/s or 1 MB/s, at random). A crawling
+# one is dropped and the download resumed on a new connection, up to this many times per file.
+SLOW_BYTES_PER_SECOND = 4_000_000
+SLOW_CHECK_SECONDS = 30
+SLOW_RECONNECTS = 20
 ALLOWED_SCHEMES = {"https", "http"}
 
 
@@ -224,12 +229,14 @@ def download(url: str, dest: Path) -> tuple[int, str, str, dict, str]:
 
     digests = {"sha256": hashlib.sha256(), "md5": hashlib.md5(usedforsecurity=False)}
     got = {"size": 0, "version": "", "total": None, "headers": {}}
+    reconnects = 0
 
     def start_over():
         digests.update(sha256=hashlib.sha256(), md5=hashlib.md5(usedforsecurity=False))
         got.update(size=0, version="", total=None)
 
     def go():
+        nonlocal reconnects
         # Continue a broken download only if the source can confirm it is still the same version of the file.
         resume = {}
         if got["size"] and got["version"]:
@@ -256,11 +263,21 @@ def download(url: str, dest: Path) -> tuple[int, str, str, dict, str]:
                            version=etag if etag and not etag.startswith("W/") else headers.get("last-modified", ""))
             with open(tmp, "r+b" if got["size"] else "wb") as out:
                 out.seek(got["size"])
-                while chunk := resp.read(CHUNK):
+                since, since_size = time.monotonic(), got["size"]
+                while chunk := resp.read(READ_SIZE):
                     out.write(chunk)
                     for digest in digests.values():
                         digest.update(chunk)
                     got["size"] += len(chunk)
+                    waited = time.monotonic() - since
+                    if waited >= SLOW_CHECK_SECONDS:
+                        slow = (got["size"] - since_size) / waited < SLOW_BYTES_PER_SECOND
+                        left = (got["total"] or 0) - got["size"]
+                        if (slow and left > SLOW_BYTES_PER_SECOND * SLOW_CHECK_SECONDS and reconnects < SLOW_RECONNECTS
+                                and got["version"] and got["headers"].get("accept-ranges") == "bytes"):
+                            reconnects += 1
+                            raise ConnectionError("slow connection; resuming on a new one")
+                        since, since_size = time.monotonic(), got["size"]
             if got["total"] is not None and got["size"] != got["total"]:
                 broken = f"truncated download: {got['size']} of {got['total']} bytes"
                 if got["size"] > got["total"]:

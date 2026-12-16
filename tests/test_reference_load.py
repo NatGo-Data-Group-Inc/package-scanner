@@ -107,6 +107,7 @@ class ResumeTest(unittest.TestCase):
                     self.send_response(200)
                 self.send_header("Content-Length", str(len(body) - start))
                 self.send_header("ETag", etag)
+                self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
                 self.wfile.write(body[start:start + test.cut])          # the connection drops after `cut` bytes
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -133,6 +134,12 @@ class ResumeTest(unittest.TestCase):
         body = self.versions[0]
         self.check(body, self.download())
         self.assertEqual(self.ranges, [None, "bytes=30000-", "bytes=60000-", "bytes=90000-"])
+
+    def test_crawling_connection_is_replaced_a_limited_number_of_times(self):
+        self.cut = 10 ** 9
+        with mock.patch.multiple(fetch, READ_SIZE=1000, SLOW_CHECK_SECONDS=0, SLOW_BYTES_PER_SECOND=10 ** 12, SLOW_RECONNECTS=3):
+            self.check(self.versions[0], self.download())
+        self.assertEqual(self.ranges, [None, "bytes=1000-", "bytes=2000-", "bytes=3000-"])
 
     def test_starts_over_when_the_file_changed(self):
         new = b"new version" * 2000
