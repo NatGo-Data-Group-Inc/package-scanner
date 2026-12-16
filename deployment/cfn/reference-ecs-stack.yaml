@@ -19,7 +19,16 @@ Parameters:
     Description: Existing evidence bucket; evidence goes under evidence/reference/
   InstanceType:
     Type: String
-    Default: m7i.xlarge
+    Default: m7i.4xlarge
+    Description: The loader checks one file and runs one ClamAV process per processor, so more processors means a faster load
+  TaskCpu:
+    Type: Number
+    Default: 15360
+    Description: CPU units for the task; leave 1024 of the instance for the ECS agent and system
+  TaskMemoryMiB:
+    Type: Number
+    Default: 57344
+    Description: Memory for the task; allow at least 2 GiB per processor
   DataVolumeSizeGiB:
     Type: Number
     Default: 2000
@@ -235,8 +244,8 @@ Resources:
     Type: AWS::ECS::TaskDefinition
     Properties:
       Family: !Sub '${EnvironmentName}-reference-linux-amd64'
-      Cpu: '3072'
-      Memory: '12288'
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemoryMiB
       NetworkMode: bridge
       RequiresCompatibilities: [EC2]
       ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn

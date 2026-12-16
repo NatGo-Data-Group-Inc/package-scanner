@@ -16,14 +16,16 @@ ENVIRONMENT_NAME="package-scanner-dev"
 PYTHON_STACK="cyber-scanner-dev-python-ecs"
 PYTHON_ASG="package-scanner-dev-python-linux-amd64"
 IMAGE_TAG=""
-INSTANCE_TYPE="m7i.xlarge"
+INSTANCE_TYPE="m7i.4xlarge"
+TASK_CPU="15360"
+TASK_MEMORY_MIB="57344"
 DATA_VOLUME_GIB="2000"
 LOCK_TOKEN="dev-lock-20260306"
 
 usage() {
   sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
   echo "Options: --region --profile --expected-account-id --stack-name --environment-name --image-tag"
-  echo "         --instance-type --data-volume-gib --deployment-lock-token"
+  echo "         --instance-type --task-cpu --task-memory-mib --data-volume-gib --deployment-lock-token"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -35,6 +37,8 @@ while [[ $# -gt 0 ]]; do
     --environment-name) ENVIRONMENT_NAME="$2"; shift 2 ;;
     --image-tag) IMAGE_TAG="$2"; shift 2 ;;
     --instance-type) INSTANCE_TYPE="$2"; shift 2 ;;
+    --task-cpu) TASK_CPU="$2"; shift 2 ;;
+    --task-memory-mib) TASK_MEMORY_MIB="$2"; shift 2 ;;
     --data-volume-gib) DATA_VOLUME_GIB="$2"; shift 2 ;;
     --deployment-lock-token) LOCK_TOKEN="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -79,6 +83,8 @@ echo "Deploying ${STACK_NAME} (account ${ACCOUNT}, ${REGION}), image tag ${IMAGE
     "SubnetIds=${SUBNETS}" \
     "EvidenceBucketName=${EVIDENCE_BUCKET}" \
     "InstanceType=${INSTANCE_TYPE}" \
+    "TaskCpu=${TASK_CPU}" \
+    "TaskMemoryMiB=${TASK_MEMORY_MIB}" \
     "DataVolumeSizeGiB=${DATA_VOLUME_GIB}" \
     "ImageTag=${IMAGE_TAG}" \
   --tags \

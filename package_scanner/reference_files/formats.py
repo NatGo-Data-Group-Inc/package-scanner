@@ -22,7 +22,7 @@ from pathlib import Path
 LMDB_MAGIC = 0xBEEFC0DE
 DIAMOND_MAGIC = 0x24AF8A415EE186D
 BLAST_TAXDB_MAGIC = 0x8739
-BLAST_PARTS = {"in", "hr", "sq", "nd", "ni", "pd", "pi", "og", "os", "ot", "to"}
+BLAST_PARTS = {"in", "hr", "sq", "nd", "ni", "pd", "pi", "hd", "hi", "xm", "og", "os", "ot", "to"}
 
 
 def _read(path: Path, offset: int, size: int) -> bytes:
@@ -121,13 +121,17 @@ def _blastdb(path: Path, head: bytes, size: int) -> str | None:
         if part == "in" or size == (headers if part == "hr" else sequences):
             return f"BLAST database volume, {count:,} sequences"
         return None
-    if part in {"nd", "pd", "ni", "pi"}:                 # sorted lookup: the index records its data file's size
+    if part in {"nd", "pd", "ni", "pi", "hd", "hi"}:                 # sorted lookup: the index records its data file's size
         index, data = path.with_suffix(suffix[:3] + "i"), path.with_suffix(suffix[:3] + "d")
         try:
             version, _kind, data_size = struct.unpack(">III", _read(index, 0, 12))
             return "BLAST lookup table" if version == 1 and data_size == _size(data) else None
         except (OSError, struct.error):
             return None
+    if part == "xm" and size > 4:                        # last sequence number, then one bit per sequence
+        count = struct.unpack_from(">I", head)[0] + 1
+        found = _blast_index_for(path)
+        return "BLAST sequence mask" if found and found[0] == count and size == 4 + (count + 7) // 8 else None
     if part == "og" and len(head) >= 32:
         version, _kind, width, count = struct.unpack_from(">IIII", head)
         return "BLAST lookup table" if version == 1 and width == 4 and size == 32 + count * 4 else None
@@ -138,6 +142,8 @@ def _blastdb(path: Path, head: bytes, size: int) -> str | None:
             total = struct.unpack("<Q", _read(path, 8 * count, 8))[0]
             if part == "ot":
                 return "BLAST lookup table" if size == table + total * 4 else None
+            if table + total == size:
+                return "BLAST lookup table"
             # accession strings, each with a length byte; the ones after the last total must end the file
             at = table + total
             tail = _read(path, at, 64 * 1024) if size - at <= 64 * 1024 else b""

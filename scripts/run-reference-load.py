@@ -15,6 +15,7 @@ failed (the rest of the load still ran), 2 usage error.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -45,6 +46,9 @@ def main(argv=None) -> int:
                         help="Scratch space; needs room for one batch plus its unpacked contents")
     parser.add_argument("--only", help="Comma-separated source ids to run (default: all)")
     parser.add_argument("--batch-gib", type=float, default=200.0, help="Scan and publish after this much is fetched")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1,
+                        help="Files checked, and ClamAV processes run, at once (default: processors; allow 1.5 GB of memory each)")
+    parser.add_argument("--downloads", type=int, default=4, help="Files downloaded at once from one source")
     parser.add_argument("--policy", type=Path, help="Policy JSON overriding the default actions and allowed kinds")
     parser.add_argument("--plan", action="store_true", help="List what would be fetched; download nothing")
     args = parser.parse_args(argv)
@@ -79,7 +83,7 @@ def main(argv=None) -> int:
         print("reference-load-error: --evidence and a valid --load-id are required for a load", file=sys.stderr)
         return 2
     runner = load.Load(args.load_id, sources, args.work, data, load.Store(args.evidence), policy=policy,
-                       batch_bytes=int(args.batch_gib * 1024 ** 3))
+                       batch_bytes=int(args.batch_gib * 1024 ** 3), jobs=args.jobs, downloads=args.downloads)
     summary = runner.run()
     t = summary["totals"]
     print(f"load {summary['load_id']}: {summary['verdict']}  new {t['new']}, changed {t['changed']}, unchanged {t['unchanged']}, "

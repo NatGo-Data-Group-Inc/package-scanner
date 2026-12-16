@@ -25,7 +25,7 @@ CHUNK = 8 * 1024 * 1024
 @dataclass
 class Limits:
     max_depth: int = 5                       # archives inside archives
-    max_members: int = 200_000               # files per archive
+    max_members: int = 2_000_000             # entries per archive (GTDB's genome archive has over 200,000)
     max_total_bytes: int = 2 * 1024 ** 4     # 2 TiB unpacked per submission
     max_ratio: float = 200.0                 # unpacked / packed for any one member
 
@@ -56,6 +56,21 @@ class Budget:
 
     def take(self, n: int) -> None:
         self.used += n
+        if self.used > self.limits.max_total_bytes:
+            raise LimitExceeded(f"unpacked total exceeds {self.limits.max_total_bytes} bytes")
+
+
+class SharedBudget(Budget):
+    """The same budget, counted across worker processes (counter is a multiprocessing.Value)."""
+
+    def __init__(self, limits: Limits, counter):
+        super().__init__(limits)
+        self.counter = counter
+
+    def take(self, n: int) -> None:
+        with self.counter.get_lock():
+            self.counter.value += n
+            self.used = self.counter.value
         if self.used > self.limits.max_total_bytes:
             raise LimitExceeded(f"unpacked total exceeds {self.limits.max_total_bytes} bytes")
 

@@ -27,7 +27,7 @@ archives.
 2. **Safe unpacking.** zip, tar (plain, gz, bz2, xz, Unix compress `.Z`) and single gz/bz2/xz/Z files
    are unpacked recursively. Members are streamed with a running byte count, so
    archives that lie about their sizes still stop at the limits (depth 5,
-   200,000 members, ratio 200:1, 2 TiB total by default). Absolute or `../`
+   2,000,000 members, ratio 200:1, 2 TiB total by default). Absolute or `../`
    paths, links, devices and encrypted members are refused and reported.
    7z, RAR and zstd are not unpacked and are reported as unchecked. `.Z` is
    read by streaming through `gzip -dc` (Python has no LZW decoder); without
@@ -53,7 +53,7 @@ archives.
 | Office (OOXML) | xlsx/xlsm, docx, pptx | `OFFICE_MACROS`, `OFFICE_EXTERNAL_LINK`, `OFFICE_EMBEDDED_OBJECT`, `OFFICE_REMOTE_TEMPLATE`, `OFFICE_DDE` |
 | Office (legacy) | xls, doc, ppt (needs `oletools`) | `OFFICE_MACROS`; `LEGACY_OFFICE_UNCHECKED` without oletools |
 | PDF active content | pdf | `PDF_ACTIVE_CONTENT` (JavaScript, OpenAction, Launch, EmbeddedFile ...), `PDF_ENCRYPTED` |
-| Formula injection | csv, tsv (also gzipped) | `CSV_FORMULA` (cells starting `=`, `+`, `-`, `@` that are not numbers; cells of only `+`/`-`, such as DNA strand columns, are ignored) |
+| Formula injection | csv, tsv (also gzipped) | `CSV_FORMULA` (review): cells starting `=`, `+`, `-`, `@` that contain a function call, a DDE link (`\|`) or an outside reference (`!`). `FORMULA_LIKE_TEXT` (info): cells that start that way but cannot run anything, such as phone numbers. Numbers and cells of only `+`/`-` are ignored |
 | Source checksums | every submitted file named in a published checksum file | `SOURCE_CHECKSUM_MISMATCH` (blocks) |
 | Secrets | text, tabular and code files up to 20 GiB; not genomic data | `SECRET` (private keys, AWS keys, tokens, password assignments) |
 | Allowed types | every file | `TYPE_NOT_ALLOWED` for kinds not on the allow list |
@@ -100,16 +100,25 @@ malware-scanned, an unreadable file or an unrecognised type all appear as findin
 ## Large files
 
 Every step streams in 8 MB chunks; a 2 GB CSV peaked at 61 MB of memory.
-Throughput was about 23 MB/s on a laptop, dominated by the formula and secrets
-checks, so a 10 GB file takes minutes and a 170 GB file about two hours.
+
+Work runs side by side, one job per processor (`--jobs`, which needs about
+1.5 GB of memory each): files are checked in separate processes, ClamAV runs as
+several processes with the files split evenly between them, and the pieces of a
+large file are scanned at the same time. The loader also downloads several files
+at once (`--downloads`, default 4 per source) and keeps downloading while a
+batch is scanned. The evidence is identical however many jobs run. ClamAV must
+report a result for every file; one it says nothing about is held as
+`MALWARE_NOT_SCANNED`. `summary.json` records the timings, and the load log
+prints the speed of each batch.
 
 ClamAV cannot scan more than 2 GiB of any one file, whatever its settings say.
 No file passes without a malware scan, so a file over ClamAV's size or time
-limits gets a second pass, recorded in `coverage.csv`:
+limits is scanned another way, recorded in `coverage.csv`. Archives holding more
+than 256 MB go straight to this route, so their contents are not unpacked twice:
 
 | Over-limit file | How it is scanned | Recorded as |
 |---|---|---|
-| Data file | In 1.9 GB pieces, each repeating the last 16 MB of the one before, so nothing can hide across a cut | `malware-pieces(N)` |
+| Data file | In 1.9 GB pieces, each repeating the last 16 MB of the one before, so nothing can hide across a cut. A piece over ClamAV's total limit is cut into four smaller overlapping parts | `malware-pieces(N)` |
 | Gzipped sequence data | The compressed file in pieces, then everything it unpacks to in pieces | also `malware-unpacked-pieces(N)` |
 | Archive | Every file inside is scanned on its own, and the archive's own bytes in pieces. Only if it unpacked completely and everything inside was scanned | `malware-contents+pieces(N)` |
 | Office, PDF, programs, pickle, 7z/RAR/zstd, encrypted | Not scanned in pieces, because ClamAV has to read these whole or they cannot be opened | held as `MALWARE_NOT_SCANNED` |
@@ -140,6 +149,10 @@ Each load (`scripts/run-reference-load.py`, `package_scanner/reference_files/loa
 1. **Fetches only what changed** since the last load. The per-source state in
    `s3://<data-bucket>/state/<source>.json` records each file's index date and
    size, HTTP headers and SHA-256. Published checksum files are always fetched.
+   Several files download at once. A broken download continues where it stopped
+   if the source still has the same version. A file that differs from its
+   published checksum is downloaded again with that checksum, up to twice,
+   because sources replace files during a load; if it still differs, it is blocked.
 2. **Scans in batches** (`--batch-gib`, default 200) so a multi-terabyte source
    fits on one data volume. Checksum files are fetched first and copied into
    every batch they cover, so verification doesn't depend on batch boundaries.
@@ -159,13 +172,20 @@ Exit status: 0 PASS, 3 REVIEW (files held), 4 FAIL, 5 some downloads failed
 `--plan` lists what a load would fetch and roughly how big it is, without
 downloading. Use it to scope a new source.
 
+A source with `"unpack": true` is published as the files inside its archives
+instead of the archives. `"leave_out": ["*.py", "*.sh"]` then drops files nobody
+needs on the MIP, such as a database's install scripts. Each dropped file is
+listed in `left-out.csv` with its SHA-256, its archive's SHA-256 and the rule
+that matched. An archive that does not unpack cleanly, or fails its checksum, is
+never unpacked this way.
+
 A source can carry a `policy` override (`actions`, `allowed_kinds_add`) for
 decisions Cyber makes about that source, such as binary index files from an
 approved source with a checksum match.
 
 ### AWS resources (`deployment/cfn/reference-ecs-stack.yaml`)
 
-One ECS-on-EC2 worker (m7i.xlarge by default) with an encrypted 2 TB gp3 data
+One ECS-on-EC2 worker (m7i.4xlarge by default: 16 processors, 64 GB) with an encrypted 2 TB gp3 data
 volume at `/data`, deleted with the instance. The auto-scaling group sits at 0
 between loads. Also: the task definition (pinned image tag), a private
 TLS-only data bucket (retained if the stack is deleted), an immutable-tag ECR
@@ -196,7 +216,6 @@ scripts/start-reference-load.sh --profile $P --sources sources.json --load-id 20
   worker scaling itself down when a load ends without anyone waiting on it.
 - NCBI GenBank genomes: a recursive listing of genomes/all/GCA is millions of
   folders; enumerating from assembly_summary_genbank.txt would be faster.
-- Parallel scanning: the scanner is single-threaded (tens of MB/s on text).
 - Cyber's view on scanning in pieces, and on `PICKLE_DATA_ONLY` files.
 - Database formats not yet recognised: bowtie2 indexes, GTDB sketches.
 - ClamAV and `oletools` in the scan image; offline signature database updates

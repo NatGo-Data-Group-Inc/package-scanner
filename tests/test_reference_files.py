@@ -15,6 +15,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -40,6 +41,8 @@ for p in paths:
         print(p + ": Eicar-Test-Signature FOUND"); hit = True
     elif b"PRETEND-TOO-BIG" in data:
         print(p + ": Heuristics.Limits.Exceeded.MaxFileSize FOUND"); hit = True
+    elif b"PRETEND-SILENT" not in data:
+        print(p + ": OK")
 sys.exit(1 if hit else 0)
 """
 
@@ -313,6 +316,15 @@ class SampleRunFixes(unittest.TestCase):
         flagged = {f["path"] for f in findings if f["code"] == "CSV_FORMULA"}
         self.assertEqual(flagged, {"real.tsv"})
 
+    def test_text_that_cannot_run_is_noted_not_held(self):
+        (self.sub / "contacts.tsv").write_text("name\tphone\tnote\nA\t+33 1 53 70 20 00\t= standard inoculum\nB\t+61 (0)8 8313\tx\n")
+        for number, cell in enumerate(["=HYPERLINK(1)", "=cmd|' /C calc'!A0", "+SUM (A1)", "@Sheet2!A1", "=1+WEBSERVICE(A1)"]):
+            (self.sub / f"bad{number}.tsv").write_text(f"a\tb\nx\t{cell}\n")
+        _, findings, _ = self.scan()
+        by_path = {f["path"]: (f["code"], f["action"]) for f in findings if "FORMULA" in f["code"]}
+        self.assertEqual(by_path.pop("contacts.tsv"), ("FORMULA_LIKE_TEXT", "info"))
+        self.assertEqual(by_path, {f"bad{n}.tsv": ("CSV_FORMULA", "review") for n in range(5)})
+
     def test_fsa_and_fas_are_fasta(self):
         (self.sub / "plasmids.fsa").write_text(">p1\nACGT\n")
         self.assertIsNone(extension_mismatch(self.sub / "plasmids.fsa", identify(self.sub / "plasmids.fsa")))
@@ -518,6 +530,101 @@ class EveryByteIsScanned(unittest.TestCase):
         _, _, codes = self.scan()
         self.assertIn("MALWARE_NOT_SCANNED", codes["big.fa"])
 
+    def test_piece_over_the_total_limit_is_cut_smaller(self):
+        # ClamAV stand-in: a 1500-byte piece is over the total limit, its 375-byte parts are not.
+        script = FAKE_CLAMSCAN.replace('    if os.environ.get("FAKE_CLAM_LIMIT")', """    if 400 < len(data) <= 1500 and "piece" in p:
+        print(p + ": Heuristics.Limits.Exceeded.MaxScanSize FOUND"); hit = True; continue
+    if os.environ.get("FAKE_CLAM_LIMIT")""")
+        Path(self.malware.binary).write_text(script)
+        (self.sub / "ok.fa").write_bytes(self.noise(5000))
+        for at in (350, 1300, 4000, 5000 - len(self.EICAR)):
+            data = bytearray(b"x" * 5000)
+            data[at:at + len(self.EICAR)] = self.EICAR
+            (self.sub / f"bad{at}.txt").write_bytes(bytes(data))
+        _, coverage, codes = self.scan()
+        self.assertEqual(coverage["ok.fa"]["verdict"], "PASS")
+        self.assertEqual(sum("MALWARE_DETECTED" in c for c in codes.values()), 4)
+
+    def test_a_file_clamav_says_nothing_about_is_held(self):
+        (self.sub / "ok.txt").write_text("fine\n")
+        (self.sub / "silent.txt").write_text("PRETEND-SILENT\n")
+        (self.sub / "big.fa").write_bytes(self.noise(5000) + b"PRETEND-SILENT")
+        summary, coverage, codes = self.scan()
+        self.assertEqual(coverage["ok.txt"]["verdict"], "PASS")
+        self.assertIn("MALWARE_NOT_SCANNED", codes["silent.txt"])
+        self.assertIn("MALWARE_NOT_SCANNED", codes["big.fa"])
+        self.assertEqual(summary["malware_scan"]["not_scanned"], 2)
+
+    def test_exit_2_for_one_file_does_not_fail_the_others(self):
+        script = Path(self.malware.binary)
+        script.write_text(FAKE_CLAMSCAN.replace("sys.exit(1 if hit else 0)", "sys.exit(2 if hit else 0)"))
+        (self.sub / "big.fa").write_bytes(self.noise(5000))       # real ClamAV exits 2 for files over 2 GiB
+        (self.sub / "ok.txt").write_text("fine\n")
+        _, coverage, _ = self.scan()
+        self.assertEqual({c["verdict"] for c in coverage.values()}, {"PASS"})
+
+    def test_clamav_failing_to_start_holds_everything(self):
+        Path(self.malware.binary).write_text("#!/bin/sh\necho 'LibClamAV Warning: old' >&2\necho 'no database' >&2\nexit 2\n")
+        (self.sub / "ok.txt").write_text("fine\n")
+        _, coverage, codes = self.scan()
+        self.assertIn("MALWARE_NOT_SCANNED", codes["ok.txt"])
+        self.assertIn("ClamAV error (exit 2): no database", coverage["ok.txt"]["checks_not_run"])
+
+    def test_known_big_files_and_archives_skip_the_whole_file_pass(self):
+        os.environ.pop("FAKE_CLAM_LIMIT")
+        (self.sub / "big.fa").write_bytes(self.noise(5000))
+        (self.sub / "big.tar.gz").write_bytes(tar_gz_bytes({"a.fa": self.noise(3000)}))
+        with mock.patch.object(checks, "WHOLE_FILE_MAX_BYTES", 4000), mock.patch.object(checks, "ARCHIVE_WHOLE_MAX_BYTES", 2000):
+            summary, coverage, _ = self.scan()
+        self.assertEqual({c["verdict"] for c in coverage.values()}, {"PASS"})
+        self.assertEqual(summary["malware_scan"], {"scanned_whole": 1, "scanned_in_pieces": 1,
+                                                   "scanned_by_contents_and_pieces": 1, "not_scanned": 0})
+
+    def test_awkward_file_names_are_scanned(self):
+        for name in ("new\nline.txt", "colon: OK", "x: Fake FOUND", "-dash.txt"):
+            (self.sub / name).write_bytes(self.EICAR)
+        _, _, codes = self.scan()
+        self.assertEqual(sum("MALWARE_DETECTED" in c for c in codes.values()), 4)
+
+
+class ParallelScan(unittest.TestCase):
+    """Any number of jobs gives the same evidence."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="refpar-"))
+        self.sub = make_submission(self.tmp)
+        for number in range(12):
+            (self.sub / f"part{number}.fa").write_bytes(EveryByteIsScanned.noise(3000 + number * 700))
+        (self.sub / "big.tar.gz").write_bytes(tar_gz_bytes({"a.fa": EveryByteIsScanned.noise(12000), "b/c.csv": b"a,b\n1,2\n"}))
+        self.fake = self.tmp / "clamscan"
+        self.fake.write_text(FAKE_CLAMSCAN)
+        self.fake.chmod(0o755)
+        os.environ["FAKE_CLAM_LIMIT"] = "2000"
+
+    def tearDown(self):
+        os.environ.pop("FAKE_CLAM_LIMIT", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def evidence(self, jobs: int) -> dict:
+        out = self.tmp / f"out{jobs}"
+        malware = checks.MalwareScanner(binary=str(self.fake), version="test", piece_bytes=1500, piece_overlap=100, jobs=jobs)
+        with mock.patch.object(checks, "MIN_BYTES_PER_PROCESS", 1000):
+            summary = scan_submission(self.sub, out, malware=malware, jobs=jobs)
+        self.assertEqual(summary["timings"]["jobs"], jobs)
+        return {name: (out / name).read_text() for name in ("manifest.csv", "findings.csv", "coverage.csv", "source-verification.csv")}
+
+    def test_same_evidence_whatever_the_number_of_jobs(self):
+        self.assertEqual(self.evidence(1), self.evidence(4))
+
+    def test_unpack_limit_is_shared_between_workers(self):
+        sub = self.tmp / "many"
+        sub.mkdir()
+        for number in range(4):
+            (sub / f"{number}.tar.gz").write_bytes(tar_gz_bytes({"a.fa": EveryByteIsScanned.noise(4000)}))
+        summary = scan_submission(sub, self.tmp / "out", limits=extract.Limits(max_total_bytes=10_000),
+                                  malware=checks.MalwareScanner(binary=str(self.fake), jobs=3), jobs=3)
+        self.assertIn("ARCHIVE_LIMIT", summary["findings_by_code"])
+
 
 class DatabaseFormats(unittest.TestCase):
     """Database files pass only when their internal numbers agree with the file."""
@@ -541,8 +648,22 @@ class DatabaseFormats(unittest.TestCase):
         self.check("taxo.k2d", b"K2TAXDAT" + struct.pack("<3Q", 2, 10, 6) + bytes(2 * 56 + 16), "kraken2")
         self.check("hash.k2d", struct.pack("<4Q", 100, 40, 15, 17) + bytes(400), "kraken2")
 
+    def test_blast_volume_mask_and_hash_lookup(self):
+        count, text = 10, b"\x00\x00\x00\x01x"
+        index = (struct.pack(">III", 5, 0, 0) + text * 3 + struct.pack(">IQI", count, 100, 10)
+                 + struct.pack(">11I", *range(0, 110, 10)) + struct.pack(">11I", *range(0, 55, 5)) + bytes(44))
+        (self.tmp / "v.nin").write_bytes(index)
+        self.check("v.nxm", struct.pack(">I", count - 1) + b"\xff\x03", "blastdb")
+        (self.tmp / "v.nhd").write_bytes(b"1\x0222\n")
+        path = self.tmp / "v.nhi"
+        path.write_bytes(struct.pack(">III", 1, 2, 5) + bytes(40))
+        self.assertEqual(identify(path).kind, "blastdb")
+        (self.tmp / "v.nhd").write_bytes(b"1\x0222\nmore\n")
+        self.assertEqual(identify(path).kind, "unknown")
+
     def test_blast_lookup_strings(self):
         strings = b"\x03abc\x02de\x04fghi"
+        self.check("db.nos", struct.pack("<3Q", 2, 4, len(strings)) + strings, "blastdb")
         self.check("db.pos", struct.pack("<3Q", 2, 4, 7) + strings, "blastdb")
 
 

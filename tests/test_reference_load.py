@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,8 @@ hit = False
 for p in paths:
     if b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE" in open(p, "rb").read():
         print(p + ": Eicar-Test-Signature FOUND"); hit = True
+    else:
+        print(p + ": OK")
 sys.exit(1 if hit else 0)
 """
 
@@ -77,7 +80,84 @@ def tar_gz(members: dict) -> bytes:
     return buf.getvalue()
 
 
+class ResumeTest(unittest.TestCase):
+    """A broken download continues where it stopped, unless the file has changed."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="refresume-"))
+        self.versions = [bytes(range(256)) * 400]
+        self.ranges, self.cut, self.accept_ranges = [], 30_000, True
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = test.versions.pop(0) if len(test.versions) > 1 else test.versions[0]
+                etag = '"' + hashlib.md5(body).hexdigest() + '"'
+                wanted = self.headers.get("Range")
+                test.ranges.append(wanted)
+                start = 0
+                if wanted and test.accept_ranges and self.headers.get("If-Range") == etag:
+                    start = int(wanted[6:-1])
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body) - start))
+                self.send_header("ETag", etag)
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(body[start:start + test.cut])          # the connection drops after `cut` bytes
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        patcher = mock.patch.object(fetch.time, "sleep")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def download(self):
+        return fetch.download(f"http://127.0.0.1:{self.httpd.server_address[1]}/big", self.tmp / "big")
+
+    def check(self, body, result):
+        self.assertEqual((self.tmp / "big").read_bytes(), body)
+        self.assertEqual(result[0], len(body))
+        self.assertEqual(result[1], hashlib.sha256(body).hexdigest())
+        self.assertEqual(result[4], hashlib.md5(body).hexdigest())
+
+    def test_continues_and_does_not_give_up_while_it_gets_further(self):
+        body = self.versions[0]
+        self.check(body, self.download())
+        self.assertEqual(self.ranges, [None, "bytes=30000-", "bytes=60000-", "bytes=90000-"])
+
+    def test_crawling_connection_is_replaced_a_limited_number_of_times(self):
+        self.cut = 10 ** 9
+        with mock.patch.multiple(fetch, READ_SIZE=1000, SLOW_CHECK_SECONDS=0, SLOW_BYTES_PER_SECOND=10 ** 12, SLOW_RECONNECTS=3):
+            self.check(self.versions[0], self.download())
+        self.assertEqual(self.ranges, [None, "bytes=1000-", "bytes=2000-", "bytes=3000-"])
+
+    def test_starts_over_when_the_file_changed(self):
+        new = b"new version" * 2000
+        self.versions.append(new)
+        self.check(new, self.download())
+
+    def test_starts_over_when_the_server_cannot_resume(self):
+        self.accept_ranges = False
+        with self.assertRaises(fetch.FetchError):
+            self.download()
+        self.assertFalse((self.tmp / "big.part").exists())
+        self.cut = 10 ** 9
+        self.check(self.versions[0], self.download())
+
+
 class LoadTest(unittest.TestCase):
+    JOBS = DOWNLOADS = 1
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="refload-"))
         self.site = self.tmp / "site"
@@ -112,7 +192,8 @@ class LoadTest(unittest.TestCase):
 
     def run_load(self, load_id, batch_bytes=200 * 1024 ** 3):
         runner = load.Load(load_id, self.sources, self.tmp / "work", load.Store(str(self.data)),
-                           load.Store(str(self.evidence)), batch_bytes=batch_bytes, malware=self.malware)
+                           load.Store(str(self.evidence)), batch_bytes=batch_bytes, malware=self.malware,
+                           jobs=self.JOBS, downloads=self.DOWNLOADS)
         return runner.run()
 
     def test_first_load_publishes_clean_files_and_holds_bad_downloads(self):
@@ -173,6 +254,59 @@ class LoadTest(unittest.TestCase):
                 statuses += [r["status"] for r in csv.DictReader(handle) if r["path"].endswith(".tar.gz")]
         self.assertEqual(statuses, ["MATCH"])
 
+    def test_file_replaced_during_the_load_is_downloaded_again(self):
+        real, calls = fetch.download, []
+
+        def download(url, dest):
+            result = real(url, dest)
+            if url.endswith("taxdump.tar.gz") and not calls:       # the source swapped the file under us, once
+                calls.append(url)
+                dest.write_bytes(b"older version")
+                return (13, hashlib.sha256(b"older version").hexdigest(), url, {}, hashlib.md5(b"older version").hexdigest())
+            return result
+        with mock.patch.object(fetch, "download", download):
+            summary = self.run_load("2026-12")
+        self.assertEqual(len(calls), 1)
+        published = self.data / "loads" / "2026-12" / "data" / "ncbi_taxonomy" / "taxdump.tar.gz"
+        self.assertEqual(published.read_bytes(), self.taxdump)
+        self.assertEqual(summary["totals"]["held"], 1)            # only the web page
+
+    def unpacking_source(self, **extra):
+        return fetch.load_sources(json.dumps({"sources": [{"id": "db", "type": "listing", "url": f"{self.server.url}/pub/taxonomy/",
+                                                           "include": ["taxdump.tar.gz*"], "dest": "db", "unpack": True, **extra}]}))
+
+    def test_install_scripts_are_left_out_and_recorded(self):
+        tax = self.site / "pub" / "taxonomy"
+        data = tar_gz({"db/genes.fsa": b">g\nACGT\n", "db/INSTALL.py": b"#!/usr/bin/env python3\nprint()\n"})
+        (tax / "taxdump.tar.gz").write_bytes(data)
+        (tax / "taxdump.tar.gz.md5").write_text(f"{hashlib.md5(data).hexdigest()}  taxdump.tar.gz\n")
+        self.sources = self.unpacking_source(leave_out=["*.py"])
+        summary = self.run_load("2026-12")
+        self.assertEqual(summary["verdict"], "PASS")
+        out = self.data / "loads" / "2026-12" / "data" / "db" / "taxdump.tar.gz.unpacked" / "db"
+        self.assertEqual([p.name for p in out.iterdir()], ["genes.fsa"])
+        with open(self.evidence / "2026-12" / "db" / "batch-0001" / "left-out.csv") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual([(r["file"], r["rule"], r["archive_sha256"]) for r in rows],
+                         [("db/INSTALL.py", "*.py", hashlib.sha256(data).hexdigest())])
+        again = self.run_load("2027-01")
+        self.assertEqual(again["totals"]["new"] + again["totals"]["changed"], 0)
+
+    def test_without_a_rule_the_script_still_holds_the_archive(self):
+        tax = self.site / "pub" / "taxonomy"
+        data = tar_gz({"genes.fsa": b">g\nACGT\n", "INSTALL.py": b"#!/usr/bin/env python3\nprint()\n"})
+        (tax / "taxdump.tar.gz").write_bytes(data)
+        (tax / "taxdump.tar.gz.md5").write_text(f"{hashlib.md5(data).hexdigest()}  taxdump.tar.gz\n")
+        self.sources = self.unpacking_source()
+        self.assertEqual(self.run_load("2026-12")["totals"]["held"], 1)
+
+    def test_archive_that_fails_its_checksum_is_never_unpacked(self):
+        (self.site / "pub" / "taxonomy" / "taxdump.tar.gz.md5").write_text("0" * 32 + "  taxdump.tar.gz\n")
+        self.sources = self.unpacking_source()
+        summary = self.run_load("2026-12")
+        self.assertEqual(summary["verdict"], "FAIL")
+        self.assertTrue((self.data / "loads" / "2026-12" / "held" / "db" / "taxdump.tar.gz").exists())
+
     def test_unreachable_source_is_an_error_not_a_pass(self):
         self.sources.append(fetch.load_sources(json.dumps({"sources": [
             {"id": "gone", "type": "file", "url": f"{self.server.url}/files/missing.fa"}]}))[0])
@@ -185,6 +319,12 @@ class LoadTest(unittest.TestCase):
         self.assertEqual(rows["ncbi-taxdump"]["to_fetch"], 2)
         self.assertGreater(rows["ncbi-taxdump"]["approx_bytes"], 1000)
         self.assertFalse((self.data / "loads").exists())
+
+
+class ParallelLoadTest(LoadTest):
+    """The same loads with files downloaded and scanned several at a time."""
+    JOBS = 2
+    DOWNLOADS = 3
 
 
 class SourceList(unittest.TestCase):
