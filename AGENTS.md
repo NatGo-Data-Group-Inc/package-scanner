@@ -34,7 +34,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Ephemeral bucket | `package-scanner-dev-scan-ephemeral-807497180525-us-east-1` |
 | Linux worker image | Rocky Linux 8, glibc 2.28, utility Python 3.11 |
 | Task family | `package-scanner-dev-python-linux-amd64` |
-| Task revision (10 Dec 2026) | 44, image tag `rhel8-py313-requested-grype-imagepins-3c0f6b5` (revision 43 plus the `image-conda-pins` input type) |
+| Task revision (17 Dec 2026) | 45, image tag `rhel8-py313-requested-grype-imagepins-naexact-2540c0b` (revision 44 plus exact-build noise rules, `not-applicable-findings.csv` and the patched conda channel) |
 | R ECS stack | `cyber-scanner-dev-r-ecs`, lock token `20260407-r-preflight` (differs from Python's) |
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
@@ -56,6 +56,12 @@ the new revision.
 Every other baked-in file was checked unchanged against `16130da`. Verified
 with a materialize test scan (`python-scan-20261110T182111Z-f0d70886`):
 SUCCEEDED, 26 conda packages, nothing missing.
+
+**Revision 45** is revision 44 plus one appended layer carrying
+`run-python-ecs-task.sh`, `scan-conda-grype.py`, `conda-cpe-map.json` and
+`generate-governance-artifacts.py` from `2540c0b` (revision 44's copies of all
+four matched `main` byte for byte first). Registered as a copy of revision 44
+with only the image changed. Roll back by registering a copy of revision 44.
 
 **Revision 44** is revision 43 plus one appended layer carrying
 `run-python-ecs-task.sh` and `scan-image-conda-request.py` from `3c0f6b5`
@@ -381,6 +387,24 @@ scanner actually consumed and confirm it is yours. Signs it is not:
 - package names with no `==` version attached
 
 ---
+
+## Fixed builds the scanner recognizes
+
+Grype matches conda packages on version number only, so a conda-forge build
+that patches a CVE without changing the version is still flagged, as are our
+own builds in `patched-packages/` (merged-but-unreleased upstream fixes:
+libexpat, ICU, and JupyterLab/Notebook rebuilt with Vega 6). The answer is a
+noise rule in `scripts/conda-cpe-map.json` limited by `records` to the exact
+conda build (conda-meta `name-version-build`), with the evidence in the
+reason. Never write a rule for a whole package version, and check the fix is
+really in the build first (for conda-forge builds, the patch list in the
+package's `info/recipe`). Every match set aside is published in
+`not-applicable-findings.csv`. When conda-forge releases a fixed version,
+move to it and delete the rule and our build. See `patched-packages/README.md`.
+
+An environment uses our builds by listing `file:///tmp/natgo-conda-channel`
+first in `channels`; the worker syncs it from
+`s3://<input-bucket>/channels/python/patched/` and checks `SHA256SUMS`.
 
 ## The approval process
 
