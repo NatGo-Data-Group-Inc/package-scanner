@@ -18,4 +18,7 @@ rm -rf node_modules build .yarn
 popd
 test -f jupyterlab/static/index.html
 test -f jupyterlab/static/third-party-licenses.json
+# JupyterLab's own test fixtures (sample extensions with old lock files) are
+# not used at run time; leave them out of the package.
+rm -rf jupyterlab/tests/mock_packages
 "$PYTHON" -m pip install . -vv --no-deps --no-build-isolation --disable-pip-version-check --check-build-dependencies

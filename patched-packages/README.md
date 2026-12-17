@@ -3,14 +3,14 @@
 Our own builds of a few conda-forge packages, for fixes that are merged
 upstream but not yet released. Each one is the conda-forge recipe with the
 upstream fix added and nothing else changed. The version number stays the
-same; the build string is `natgo_1`, so the scanner and anyone reading a
+same; the build string starts with `natgo_` (currently `natgo_2` for libexpat and JupyterLab, `natgo_1` for the others), so the scanner and anyone reading a
 `conda list` can tell our build from conda-forge's.
 
 | Package | Version | What it fixes | Upstream source of the fix | Drop it when |
 |---|---|---|---|---|
-| libexpat, expat | 2.11.0 | CVE-2026-137992, CVE-2026-141595, CVE-2026-141596 | libexpat pull requests #1537, #1535, #1545 (merged, not yet released) | conda-forge ships a libexpat release after 2.11.0 |
+| libexpat, expat | 2.11.0 | CVE-2026-137992, CVE-2026-141595, CVE-2026-141596, CVE-2026-137951, CVE-2026-139881 | libexpat pull requests #1537, #1535, #1545, #1534, #1542 (merged, not yet released) | conda-forge ships a libexpat release after 2.11.0 |
 | icu | 79.1 | CVE-2026-137326 | ICU commit 589ae9b8, ICU-23572 (merged 16 Dec 2026) | conda-forge ships an ICU release with the fix |
-| jupyterlab | 4.7.0 | Vega 5 XSS advisories GHSA-7f2v-3qq3-vvjf and GHSA-m9rg-mr6g-75gm; glob GHSA-5j98-mcp5-4vw2 and minimatch ReDoS advisories in the shipped `staging/yarn.lock` | Browser code rebuilt with Vega 6.4.3, Vega-Lite 6.5.0, vega-embed 7.5.0, glob 10.5.0, minimatch 9.0.9 (JupyterLab's own move to Vega 6 is pull request #20801, open) | conda-forge ships a JupyterLab built with Vega 6 |
+| jupyterlab | 4.7.0 | Vega 5 XSS advisories GHSA-7f2v-3qq3-vvjf and GHSA-m9rg-mr6g-75gm; advisories for build tools listed in the shipped `staging/yarn.lock` (glob, minimatch, css-what, semver, terser) and for KaTeX | Browser code rebuilt with Vega 6.4.3, Vega-Lite 6.5.0, vega-embed 7.5.0 and the fixed versions in `resolutions.json`; JupyterLab's own test fixtures (`tests/mock_packages`, sample extensions with old lock files) are left out (JupyterLab's own move to Vega 6 is pull request #20801, open) | conda-forge ships a JupyterLab built with Vega 6 |
 | notebook | 7.7.0 | The same Vega advisories (Notebook bundles Vega 5.32.0 without a lock file, so scanners do not see it) | Browser code rebuilt with the same Vega versions | conda-forge ships a Notebook built with Vega 6 |
 
 Only the libexpat test suite has been run locally (it passes with the patch).

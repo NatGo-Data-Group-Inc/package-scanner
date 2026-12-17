@@ -8,10 +8,10 @@ source:
   url: https://github.com/libexpat/libexpat/releases/download/R_{{ version|replace(".", "_") }}/expat-{{ version }}.tar.xz
   sha256: 61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
   patches:
-    - libexpat-2.11.0-CVE-2026-137992-141595-141596.patch
+    - libexpat-2.11.0-upstream-security-fixes.patch
 
 build:
-  number: 101
+  number: 102
 
 requirements:
   build:
@@ -35,7 +35,7 @@ outputs:
       - lib/libexpat.*.dylib       # [osx]
       - Library/bin/libexpat.dll   # [win]
     build:
-      string: natgo_1
+      string: natgo_2
       ignore_run_exports_from:
         # This package needs the compiler for the tests, but the library
         # does not link to libstdc++.so
@@ -56,7 +56,7 @@ outputs:
   - name: expat
     script: {{ "install.bat" if win else "install.sh" }}
     build:
-      string: natgo_1
+      string: natgo_2
       run_exports:
         # changes soname at major versions, default settings OK
         # https://abi-laboratory.pro/tracker/timeline/expat/

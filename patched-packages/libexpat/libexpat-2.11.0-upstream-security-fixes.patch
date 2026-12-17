@@ -10,8 +10,45 @@ index 51e3ed5c..00edce39 100644
    bool is_param;
    bool is_internal; /* true if declared in internal subset outside PE */
  #  if XML_GE == 1
+diff --git a/lib/random_dev_urandom.c b/lib/random_dev_urandom.c
+index 9353fbbd..4c961463 100644
+--- a/lib/random_dev_urandom.c
++++ b/lib/random_dev_urandom.c
+@@ -46,7 +46,7 @@
+ /* Extract entropy from /dev/urandom */
+ bool
+ writeRandomBytes_dev_urandom(void *target, size_t count) {
+-  int success = false; /* full count bytes written? */
++  bool success = false; /* full count bytes written? */
+   size_t bytesWrittenTotal = 0;
+ 
+   const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+@@ -54,20 +54,21 @@ writeRandomBytes_dev_urandom(void *target, size_t count) {
+     return false;
+   }
+ 
++  ssize_t bytesWrittenMore;
+   do {
+     void *const currentTarget = (char *)target + bytesWrittenTotal;
+     const size_t bytesToWrite = count - bytesWrittenTotal;
+ 
+     errno = 0;
+ 
+-    const ssize_t bytesWrittenMore = read(fd, currentTarget, bytesToWrite);
++    bytesWrittenMore = read(fd, currentTarget, bytesToWrite);
+ 
+     if (bytesWrittenMore > 0) {
+       bytesWrittenTotal += bytesWrittenMore;
+       if (bytesWrittenTotal >= count)
+         success = true;
+     }
+-  } while (! success && (errno == EINTR));
++  } while (! success && (bytesWrittenMore > 0 || errno == EINTR));
+ 
+   close(fd);
+   return success;
 diff --git a/lib/xmlparse.c b/lib/xmlparse.c
-index c252bce8..d657ba0a 100644
+index c252bce8..59df09ca 100644
 --- a/lib/xmlparse.c
 +++ b/lib/xmlparse.c
 @@ -383,6 +383,11 @@ typedef struct {
@@ -91,7 +128,19 @@ index c252bce8..d657ba0a 100644
          && (parser->m_parsingStatus.parsing == XML_SUSPENDED
              || (parser->m_parsingStatus.parsing == XML_PARSING
                  && parser->m_reenter))) {
-@@ -8218,16 +8243,15 @@ static int
+@@ -8042,8 +8067,9 @@ static enum XML_Error
+ storeSelfEntityValue(XML_Parser parser, ENTITY *entity) {
+   // This will store "&amp;entity123;" in entity->textPtr
+   // to end up as "&entity123;" in the handler.
+-  const char *const entity_start = "&amp;";
+-  const char *const entity_end = ";";
++  const XML_Char entity_start[]
++      = {ASCII_AMP, ASCII_a, ASCII_m, ASCII_p, ASCII_SEMI, '\0'};
++  const XML_Char entity_end[] = {ASCII_SEMI, '\0'};
+ 
+   STRING_POOL *const pool = &(parser->m_dtd->entityValuePool);
+   if (! poolAppendString(pool, entity_start)
+@@ -8218,16 +8244,15 @@ static int
  defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
                  bool isId, const XML_Char *value, XML_Parser parser) {
    DEFAULT_ATTRIBUTE *att;
@@ -117,7 +166,7 @@ index c252bce8..d657ba0a 100644
    if (type->nDefaultAtts == type->allocDefaultAtts) {
      /* Detect and prevent integer overflow */
      if (type->allocDefaultAtts > SIZE_MAX / 2) {
-@@ -8244,12 +8268,21 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
+@@ -8244,12 +8269,21 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
        return 0;
      }
  
@@ -140,7 +189,7 @@ index c252bce8..d657ba0a 100644
    }
    att = type->defaultAtts + type->nDefaultAtts;
    att->id = attId;
-@@ -8276,6 +8309,8 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
+@@ -8276,6 +8310,8 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
      nameAndDefaultAttribute->initialized = true;
    }
  
@@ -149,7 +198,7 @@ index c252bce8..d657ba0a 100644
    type->nDefaultAtts += 1;
    return 1;
  }
-@@ -8591,6 +8626,7 @@ dtdReset(DTD *p, XML_Parser parser) {
+@@ -8591,6 +8627,7 @@ dtdReset(DTD *p, XML_Parser parser) {
        break;
      hashTableDestroy(&(e->defaultAttForName));
      FREE(parser, e->defaultAtts);
@@ -157,7 +206,7 @@ index c252bce8..d657ba0a 100644
    }
    hashTableClear(&(p->generalEntities));
  #ifdef XML_DTD
-@@ -8633,6 +8669,7 @@ dtdDestroy(DTD *p, XML_Bool isDocEntity, XML_Parser parser) {
+@@ -8633,6 +8670,7 @@ dtdDestroy(DTD *p, XML_Bool isDocEntity, XML_Parser parser) {
        break;
      hashTableDestroy(&(e->defaultAttForName));
      FREE(parser, e->defaultAtts);
@@ -165,7 +214,7 @@ index c252bce8..d657ba0a 100644
    }
    hashTableDestroy(&(p->generalEntities));
  #ifdef XML_DTD
-@@ -8732,9 +8769,16 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
+@@ -8732,9 +8770,16 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
        if (oldE->nDefaultAtts > SIZE_MAX / sizeof(DEFAULT_ATTRIBUTE)) {
          return 0;
        }
@@ -182,7 +231,7 @@ index c252bce8..d657ba0a 100644
          return 0;
        }
      }
-@@ -8742,6 +8786,10 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
+@@ -8742,6 +8787,10 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
        newE->idAtt = (ATTRIBUTE_ID *)lookup(oldParser, &(newDtd->attributeIds),
                                             oldE->idAtt->name, 0);
      newE->allocDefaultAtts = newE->nDefaultAtts = oldE->nDefaultAtts;

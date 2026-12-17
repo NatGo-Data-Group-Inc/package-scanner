@@ -11,8 +11,8 @@ source:
 
 build:
   noarch: python
-  number: 101
-  string: natgo_1
+  number: 102
+  string: natgo_2
   entry_points:
     - jupyter-lab = jupyterlab.labapp:main
     - jupyter-labextension = jupyterlab.labextensions:main
