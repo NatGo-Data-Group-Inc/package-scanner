@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/prefix-dev/recipe-format/main/schema.json
+schema_version: 1
+
+context:
+  version: "7.7.0"
+  jupyterlab_min: "4.7.0"
+  jupyterlab_max: "4.8"
+  jupyter_builder_min: "1.4.0"
+  jupyter_builder_max: "2"
+  python_check_max: "3.15"
+
+package:
+  name: notebook
+  version: ${{ version }}
+
+source:
+  url: https://github.com/jupyter/notebook/archive/refs/tags/v${{ version }}.tar.gz
+  sha256: da55f61944c77587da6a95341901781ad87318200564b0c8cc382aa0285c8d9f
+
+build:
+  number: 101
+  string: natgo_1
+  noarch: python
+  script: build.sh
+  python:
+    entry_points:
+      - jupyter-notebook = notebook.app:main
+
+requirements:
+  host:
+    - hatch-jupyter-builder >=0.5
+    - nodejs >=24,<25
+    - jupyterlab ==4.7.0
+    - hatchling >=1.27
+    - jupyter-builder >=${{ jupyter_builder_min }},<${{ jupyter_builder_max }}
+    - pip
+    - python ${{ python_min }}.*
+  run:
+    - jupyter_server >=2.19.0,<3
+    - jupyter-builder >=${{ jupyter_builder_min }},<${{ jupyter_builder_max }}
+    - jupyterlab >=${{ jupyterlab_min }},<${{ jupyterlab_max }}
+    - jupyterlab_server >=2.29.0,<3
+    - notebook-shim >=0.2,<0.3
+    - python >=${{ python_min }}
+    - tornado >=6.2.0
+
+tests:
+  - package_contents:
+      strict: true
+      files:
+        - etc/jupyter/jupyter_server_config.d/**
+        - share/applications/jupyter-notebook.desktop
+        - share/icons/hicolor/scalable/apps/notebook.svg
+        - share/jupyter/lab/schemas/@jupyter-notebook/**
+        - share/jupyter/labextensions/@jupyter-notebook/lab-extension/**
+      site_packages:
+        - notebook/**
+        - notebook-${{ version }}.dist-info/**
+  - python:
+      imports: notebook
+      pip_check: true
+      python_version:
+        - ${{ python_min }}.*
+        - ${{ python_check_max }}.*
+  - requirements:
+      run:
+        - jupyter-builder ${{ jupyter_builder_min }}.*
+        - jupyterlab ${{ jupyterlab_min }}.*
+        - pip
+        - python ${{ python_min }}.*
+    script:
+      - pip check
+      - jupyter notebook -h
+      - jupyter-notebook -h
+      - jupyter labextension list --debug
+      - jupyter labextension list --debug 2>&1 | python -c "import sys, re; ok = re.findall(r'@jupyter-notebook/lab-extension.*enabled.*OK', sys.stdin.read()); print(ok); assert ok, 'lab extension is not ok'"
+
+about:
+  license: BSD-3-Clause
+  license_file:
+    - LICENSE
+    - notebook/labextension/static/third-party-licenses.json
+    - notebook/static/third-party-licenses.json
+  summary: A web-based notebook environment for interactive computing
+  homepage: https://pypi.org/project/notebook
+  repository: https://github.com/jupyter/notebook
+  documentation: https://jupyter-notebook.readthedocs.io
+
+extra:
+  recipe-maintainers:
+    - krassowski
+    - SylvainCorlay
+    - jakirkham
+    - minrk
+    - pelson
+    - gnestor
+    - takluyver
+    - lresende
+    - bollwyvl
+    - blink1073
+    - davidbrochart
+    - jtpio

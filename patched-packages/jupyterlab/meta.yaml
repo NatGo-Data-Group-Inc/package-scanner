@@ -1,0 +1,103 @@
+{% set version = "4.7.0" %}
+{% set jupyter_builder_min = "1.4.0" %}
+
+package:
+  name: jupyterlab
+  version: {{ version }}
+
+source:
+  url: https://files.pythonhosted.org/packages/source/j/jupyterlab/jupyterlab-{{ version }}.tar.gz
+  sha256: e8b3b8fc9a95bfaaf8e25fea0d4bd5eb7735a62eab3cc13d54e04ff985486baf
+
+build:
+  noarch: python
+  number: 101
+  string: natgo_1
+  entry_points:
+    - jupyter-lab = jupyterlab.labapp:main
+    - jupyter-labextension = jupyterlab.labextensions:main
+    - jupyter-labhub = jupyterlab.labhubapp:main
+
+requirements:
+  host:
+    - hatch-jupyter-builder >=0.3.2
+    - nodejs >=24,<25
+    - hatchling >=1.27.0
+    - jupyter-builder >={{ jupyter_builder_min }}
+    - pip
+    - python 3.11
+    - python-build
+  run:
+    - async-lru >=2.0.0
+    - httpx2 >=2,<3
+    - ipykernel >=6.5.0,!=6.30.0
+    - jinja2 >=3.0.3
+    - jupyter_core
+    - jupyter_server >=2.19.0,<3
+    - jupyter-builder >={{ jupyter_builder_min }}
+    - jupyter-lsp >=2.0.0
+    - jupyterlab_server >=2.29.0,<3
+    - notebook-shim >=0.2
+    - packaging >=24.2
+    - python >=3.11
+    - tornado >=6.2.0
+    - traitlets
+    - typing_extensions >=4.6.1
+
+test:
+  requires:
+    - nodejs >=24,<25
+    - pip
+    - python 3.11
+  imports:
+    - jupyterlab
+  commands:
+    - pip check
+    - jupyter lab --version
+    - jlpm --version
+    # TODO: figure out a handy command for yarn 3.4+ that emulates the previous version lister
+    # - jlpm versions
+    - jupyter labextension list
+    - jupyter lab licenses
+    - jupyter lab path
+    - jupyter server extension list
+    - jupyter server extension list 2>&1 | python -c "import sys, re; ok = re.findall(r'jupyterlab.*{{ version.replace(".", "\\.") }}.*OK', sys.stdin.read()); print(ok); assert ok, 'server extension is not ok'"
+    - jupyter lab build --dev-build=False --minimize=False --debug
+    - jupyter lab clean
+
+app:
+  entry: jupyter lab
+  icon: icon.png
+  summary: JupyterLab {{ version }}
+  type: desk
+
+about:
+  home: https://pypi.org/project/jupyterlab
+  license: BSD-3-Clause
+  license_family: BSD
+  license_file:
+    - LICENSE
+    - jupyterlab/static/third-party-licenses.json
+  summary: >
+    An extensible environment for interactive and reproducible computing, based on the Jupyter Notebook and Architecture.
+  doc_url: https://jupyterlab.readthedocs.io
+  dev_url: https://github.com/jupyterlab/jupyterlab
+  description: >
+    JupyterLab is the next-generation user interface for Project Jupyter. It offers all the familiar building blocks of the classic Jupyter Notebook (notebook, terminal, text editor, file browser, rich outputs, etc.) in a flexible and powerful user inteface. Eventually, JupyterLab will replace the classic Jupyter Notebook.
+
+    JupyterLab can be extended using extensions that are npm packages and use our public APIs. You can search for the GitHub topic or npm keyword `jupyterlab-extension` to find extensions. To learn more about extensions, see our user documentation.
+
+    JupyterLab is suitable for general usage. For JupyterLab extension developers, the extension APIs will continue to evolve.
+
+extra:
+  recipe-maintainers:
+    - krassowski
+    - afshin
+    - blink1073
+    - bollwyvl
+    - ellisonbg
+    - fcollonval
+    - ian-r-rose
+    - jasongrout
+    - jochym
+    - jtpio

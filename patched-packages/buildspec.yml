@@ -1,0 +1,14 @@
+# Run with the existing Python scan CodeBuild project (see README.md).
+version: 0.2
+env:
+  shell: bash
+phases:
+  build:
+    commands:
+      - set -euo pipefail
+      - mkdir -p /tmp/src /tmp/mm /tmp/out && aws s3 cp "s3://$INPUT_BUCKET/$PATCHED_SOURCE_KEY" /tmp/src.zip && unzip -q /tmp/src.zip -d /tmp/src
+      - curl --retry 5 -fsSL -o /tmp/mm.tar.bz2 https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.9.0-0.tar.bz2 && tar -xjf /tmp/mm.tar.bz2 -C /tmp/mm bin/micromamba && install -m 0755 /tmp/mm/bin/micromamba /usr/local/bin/micromamba
+      - BUILD_EXIT=0; bash /tmp/src/patched-packages/build-channel.sh /tmp/out $PATCHED_PACKAGES || BUILD_EXIT=$?
+      - cp -R /tmp/src/patched-packages/locks /tmp/out/ 2>/dev/null || true
+      - aws s3 cp --recursive --only-show-errors /tmp/out "s3://$EPHEMERAL_BUCKET/$EPHEMERAL_PREFIX/patched-channel/${CODEBUILD_BUILD_ID##*:}/"
+      - exit $BUILD_EXIT

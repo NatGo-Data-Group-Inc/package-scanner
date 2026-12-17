@@ -212,6 +212,31 @@ def parse_grype(path: Path) -> List[dict]:
     return out
 
 
+def parse_grype_not_applicable(path: Path) -> List[dict]:
+    """Matches a noise rule set aside, with the rule's reason, for the evidence."""
+    if not path.exists():
+        return []
+    data = load_json(path)
+    out: List[dict] = []
+    for match in (data.get("ignoredMatches") or []) if isinstance(data, dict) else []:
+        artifact = match.get("artifact") or {}
+        vuln = match.get("vulnerability") or {}
+        locations = [loc.get("path", "") for loc in artifact.get("locations") or []]
+        out.append(
+            {
+                "package_name": artifact.get("name", ""),
+                "package_version": artifact.get("version", ""),
+                "package_location": "; ".join(sorted(set(locations))),
+                "vulnerability_id": vuln.get("id", ""),
+                "severity": severity_norm(vuln.get("severity")),
+                "nvd_url": nvd_url(vuln.get("id", "")),
+                "reason": "; ".join(r.get("reason", "") for r in match.get("appliedIgnoreRules") or []),
+            }
+        )
+    out.sort(key=lambda r: (r["package_name"], r["vulnerability_id"], r["package_location"]))
+    return out
+
+
 def _parse_safety_v3(data: dict, path: Path) -> List[dict]:
     """Extract vulnerabilities from Safety CLI v3 schema (schema_version 3.0)."""
     out: List[dict] = []
@@ -509,6 +534,24 @@ def generate_governance_artifacts(
         remediation_spreadsheet,
     )
 
+    not_applicable = parse_grype_not_applicable(run_path / "grype-report.json")
+    for row in not_applicable:
+        row["platform"] = platform
+    csv_write(
+        run_path / "not-applicable-findings.csv",
+        [
+            "platform",
+            "package_name",
+            "package_version",
+            "package_location",
+            "vulnerability_id",
+            "severity",
+            "nvd_url",
+            "reason",
+        ],
+        not_applicable,
+    )
+
     output_manifest = []
     for name in [
         "approval-candidate-packages.csv",
@@ -516,6 +559,7 @@ def generate_governance_artifacts(
         "remediation-required.csv",
         "remediation-exceptions.csv",
         "remediation-spreadsheet.csv",
+        "not-applicable-findings.csv",
     ]:
         p = run_path / name
         output_manifest.append(
@@ -554,6 +598,7 @@ def generate_governance_artifacts(
             "findings_total": len(findings),
             "required_total": len(remediation_required),
             "exceptions_total": len(remediation_exceptions),
+            "not_applicable_total": len(not_applicable),
             "gate_hits": gate_hits,
             "findings_by_scanner": {
                 "trivy": len([f for f in findings if f.get("scanner") == "trivy"]),

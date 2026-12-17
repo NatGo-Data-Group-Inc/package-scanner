@@ -51,6 +51,11 @@ def load_map(path: Path) -> tuple[dict, list]:
     for name, value in cpes.items():
         if value.count(":") != 1:
             raise ValueError(f"{path}: cpes[{name!r}] must be 'vendor:product', got {value!r}")
+    for rule in rules:
+        if not rule.get("vulnerability") or not rule.get("packages") or not rule.get("reason"):
+            raise ValueError(f"{path}: every noise rule needs vulnerability, packages and reason: {rule!r}")
+        if "records" in rule and not rule["records"]:
+            raise ValueError(f"{path}: noise rule for {rule['vulnerability']} has an empty records list")
     return cpes, rules
 
 
@@ -114,13 +119,33 @@ def rewrite_sbom(sbom: dict, cpe_map: dict, *, pins: dict | None = None,
     }
 
 
+def conda_records(artifact: dict) -> set:
+    """conda-meta record names (name-version-build) an artifact was read from."""
+    records = set()
+    for path in artifact_paths(artifact):
+        parts = path.replace("\\", "/").split("/")
+        if len(parts) >= 2 and parts[-2] == "conda-meta" and parts[-1].endswith(".json"):
+            records.add(parts[-1][: -len(".json")])
+    return records
+
+
+def rule_applies(rule: dict, vid: str, artifact: dict) -> bool:
+    """A rule names a vulnerability and package names. With ``records`` it is
+    limited to those exact conda builds (name-version-build), so another build
+    of the same version, which may lack the fix, is still reported."""
+    if rule.get("vulnerability") != vid or artifact.get("name") not in (rule.get("packages") or []):
+        return False
+    records = rule.get("records")
+    return records is None or bool(conda_records(artifact) & set(records))
+
+
 def apply_noise_rules(report: dict, rules: list) -> int:
     matches = report.get("matches") or []
     kept, ignored = [], list(report.get("ignoredMatches") or [])
     for match in matches:
         vid = (match.get("vulnerability") or {}).get("id")
         pkg = (match.get("artifact") or {}).get("name")
-        rule = next((r for r in rules if r.get("vulnerability") == vid and pkg in (r.get("packages") or [])), None)
+        rule = next((r for r in rules if rule_applies(r, vid, match.get("artifact") or {})), None)
         if rule:
             match["appliedIgnoreRules"] = [{"vulnerability": vid, "package": {"name": pkg}, "reason": rule.get("reason", "")}]
             ignored.append(match)
