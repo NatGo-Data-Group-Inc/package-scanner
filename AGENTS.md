@@ -34,7 +34,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Ephemeral bucket | `package-scanner-dev-scan-ephemeral-807497180525-us-east-1` |
 | Linux worker image | Rocky Linux 8, glibc 2.28, utility Python 3.11 |
 | Task family | `package-scanner-dev-python-linux-amd64` |
-| Task revision (17 Dec 2026) | 46, image tag `rhel8-py313-requested-grype-imagepins-naexact-55bccc1` (revision 45 plus the expanded `conda-cpe-map.json` from `55bccc1`) |
+| Task revision (18 Dec 2026) | 47, image tag `rhel8-py313-requested-grype-imagepins-naexact-gpu-3e6aa67` (revision 46 plus GPU builds and the x86-64-only gcc rule, from `3e6aa67`) |
 | R ECS stack | `cyber-scanner-dev-r-ecs`, lock token `20260407-r-preflight` (differs from Python's) |
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
@@ -56,6 +56,14 @@ the new revision.
 Every other baked-in file was checked unchanged against `16130da`. Verified
 with a materialize test scan (`python-scan-20261110T182111Z-f0d70886`):
 SUCCEEDED, 26 conda packages, nothing missing.
+
+**Revision 47** is revision 46 plus one appended layer carrying
+`run-python-ecs-task.sh`, `scan-conda-grype.py` and `conda-cpe-map.json` from
+`3e6aa67`: an environment that pins `cuda-version` is scanned as a GPU build,
+and the gcc CVE-2023-4039 rule applies only to `linux-64`. Revision 46's
+copies of the two scripts matched `55bccc1` first. Registered as a copy of
+revision 46 with only the image changed; roll back by registering a copy of
+revision 46.
 
 **Revision 46** is revision 45 plus one appended layer carrying
 `scripts/conda-cpe-map.json` from `55bccc1` (more exact-build rules). The
