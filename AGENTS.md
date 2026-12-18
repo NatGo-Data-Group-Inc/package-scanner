@@ -491,7 +491,11 @@ Verify before relying on any of these; they are as of commit `cd27b79`.
 9. **The CPU-only filter removes GPU packages from conda scans.**
    `run-python-ecs-task.sh` strips `cuda*`/`cudnn*` entries from
    `environment.yml` when `PYTHON_CPU_ONLY=true` (the default), so packages
-   such as `cudatoolkit` are neither solved nor scanned.
+   such as `cudatoolkit` are neither solved nor scanned. **Fixed in code:**
+   an environment that pins `cuda-version` (for example `cuda-version==12.9`)
+   is a GPU build. Its CUDA packages are kept and solved with
+   `CONDA_OVERRIDE_CUDA` set to that version, and `gpu-build.txt` records this
+   in the evidence. Environments without the pin are still CPU-only.
 10. **The R scan skipped "recommended" packages.** `scan-r-vulnerabilities.py`
    skipped both `base` and `recommended`. Recommended packages (`Matrix`,
    `MASS`, `survival`, `nlme`, `mgcv` ...) are ordinary CRAN packages updated
