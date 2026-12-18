@@ -593,6 +593,7 @@ GRYPE_EXIT=0
 if [[ "${MATERIALIZE_AFTER_SCAN}" == "true" && -d "${ENV_PREFIX}" ]]; then
   "${PYTHON_BIN}" "${SCRIPT_ROOT}/scan-conda-grype.py" \
     --env-prefix "${ENV_PREFIX}" \
+    --conda-subdir "${CONDA_SUBDIR}" \
     --out "${RUN_DIR}/grype-report.json" \
     --sbom-out "${RUN_DIR}/grype-sbom.syft.json" > "${RUN_DIR}/grype.log" 2>&1 || GRYPE_EXIT=$?
   cat "${RUN_DIR}/grype.log"

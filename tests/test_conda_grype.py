@@ -89,9 +89,27 @@ class RewriteSbom(unittest.TestCase):
         report = {"matches": [match("libgcc", "16.2.0", "CVE-2023-4039", "Medium"),
                               match("zlib", "1.3.2", "CVE-2023-4039", "Medium"),
                               match("icu", "75.1", "CVE-2026-137326", "High")]}
-        self.assertEqual(self.mod.apply_noise_rules(report, self.rules), 1)
+        self.assertEqual(self.mod.apply_noise_rules(report, self.rules, "linux-64"), 1)
         self.assertEqual([m["artifact"]["name"] for m in report["matches"]], ["zlib", "icu"])
         self.assertTrue(report["ignoredMatches"][0]["appliedIgnoreRules"][0]["reason"])
+
+    def test_gcc_rule_is_x86_64_only(self):
+        for subdir in ("linux-aarch64", None):
+            report = {"matches": [match("libgcc", "16.2.0", "CVE-2023-4039", "Medium")]}
+            self.assertEqual(self.mod.apply_noise_rules(report, self.rules, subdir), 0,
+                             f"the ARM64 gcc CVE stays a finding when the platform is {subdir}")
+
+    def test_rule_with_empty_subdirs_is_refused(self):
+        tmp = ROOT / ".tmp-tests"
+        tmp.mkdir(exist_ok=True)
+        path = tmp / f"map-{uuid.uuid4().hex}.json"
+        try:
+            path.write_text(json.dumps({"cpes": {}, "noise_rules": [
+                {"vulnerability": "CVE-1", "packages": ["x"], "reason": "x", "subdirs": []}]}))
+            with self.assertRaises(ValueError):
+                self.mod.load_map(path)
+        finally:
+            path.unlink()
 
     def test_exact_build_rule_covers_only_that_build(self):
         def at(m, record):

@@ -408,6 +408,9 @@ really in the build first (for conda-forge builds, the patch list in the
 package's `info/recipe`). Every match set aside is published in
 `not-applicable-findings.csv`. When conda-forge releases a fixed version,
 move to it and delete the rule and our build. See `patched-packages/README.md`.
+A rule that holds only on some platforms lists them in `subdirs` (conda
+subdirs, e.g. `linux-64`); the worker passes its platform with
+`--conda-subdir`, and when the platform is unknown such a rule does not apply.
 
 An environment uses our builds by listing `file:///tmp/natgo-conda-channel`
 first in `channels`; the worker syncs it from
@@ -559,7 +562,8 @@ handled or the result looks cleaner than it is:
 
 Known noise: CVE-2023-4039 matches the gcc runtime libraries (`libgcc`,
 `libgomp`, `libstdcxx`) through a date constraint; it is an ARM64 gcc
-stack-protector issue and does not apply to these packages on x86_64.
+stack-protector issue and does not apply to these packages on x86_64. Its
+rule is limited by `subdirs` to `linux-64`, so an ARM64 scan still reports it.
 
 **Not built yet:**
 

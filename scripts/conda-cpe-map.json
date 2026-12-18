@@ -101,6 +101,9 @@
         "libgfortran-ng",
         "libgfortran5"
       ],
+      "subdirs": [
+        "linux-64"
+      ],
       "reason": "ARM64 gcc stack-protector code-generation issue matched through a date constraint; does not apply to these x86_64 runtime libraries"
     },
     {
