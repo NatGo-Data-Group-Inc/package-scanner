@@ -93,6 +93,34 @@ class RewriteSbom(unittest.TestCase):
         self.assertEqual([m["artifact"]["name"] for m in report["matches"]], ["zlib", "icu"])
         self.assertTrue(report["ignoredMatches"][0]["appliedIgnoreRules"][0]["reason"])
 
+    def test_exact_build_rule_covers_only_that_build(self):
+        def at(m, record):
+            m["artifact"]["locations"] = [{"path": f"/opt/env/conda-meta/{record}.json"}]
+            return m
+        report = {"matches": [at(match("libssh2", "1.11.1", "CVE-2026-7598", "Critical"), "libssh2-1.11.1-h1814cea_3"),
+                              at(match("libssh2", "1.11.1", "CVE-2026-7598", "Critical"), "libssh2-1.11.1-hcf80075_0"),
+                              match("libssh2", "1.11.1", "CVE-2026-7598", "Critical")]}
+        self.assertEqual(self.mod.apply_noise_rules(report, self.rules), 1)
+        self.assertEqual(len(report["matches"]), 2, "an older build or one with no conda record stays a finding")
+        self.assertIn("patch", report["ignoredMatches"][0]["appliedIgnoreRules"][0]["reason"])
+
+    def test_every_rule_is_complete_and_exact_build_rules_name_records(self):
+        for rule in self.rules:
+            self.assertTrue(rule["vulnerability"] and rule["packages"] and rule["reason"], rule)
+            for record in rule.get("records", []):
+                self.assertTrue(any(record.startswith(name + "-") for name in rule["packages"]), record)
+
+    def test_rule_without_packages_is_refused(self):
+        tmp = ROOT / ".tmp-tests"
+        tmp.mkdir(exist_ok=True)
+        path = tmp / f"map-{uuid.uuid4().hex}.json"
+        try:
+            path.write_text(json.dumps({"cpes": {}, "noise_rules": [{"vulnerability": "CVE-1", "reason": "x"}]}))
+            with self.assertRaises(ValueError):
+                self.mod.load_map(path)
+        finally:
+            path.unlink()
+
     def test_severity_counts_are_unique_per_package_and_cve(self):
         report = {"matches": [match("icu", "75.1", "CVE-1", "High"), match("icu", "75.1", "CVE-1", "High"),
                               match("xz", "5.2.6", "CVE-2", "Medium")]}
@@ -122,6 +150,10 @@ class GovernanceReadsGrype(unittest.TestCase):
                              [("icu", "HIGH", "no")])
             self.assertEqual(result["gate_hits"], 1)
             self.assertNotEqual(result["summary"]["artifacts"]["grype_report"]["sha256"], "N/A")
+            self.assertEqual(result["summary"]["counts"]["not_applicable_total"], 1)
+            rows = (run_dir / "not-applicable-findings.csv").read_text().splitlines()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("CVE-2023-4039", rows[1])
         finally:
             shutil.rmtree(run_dir)
 

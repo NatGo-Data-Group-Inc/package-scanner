@@ -279,6 +279,18 @@ else
   cp "/tmp/scan-input/${input_basename}" "${RUN_DIR}/environment.yml"
 fi
 
+# Our own builds of packages whose upstream fix is merged but not yet
+# released (patched-packages/ in the repository). An environment opts in by
+# listing the channel below; it is fetched from the input bucket and checked
+# against its own SHA256SUMS before anything is solved.
+PATCHED_CHANNEL_DIR="/tmp/natgo-conda-channel"
+if grep -q "file://${PATCHED_CHANNEL_DIR}" "${RUN_DIR}/environment.yml"; then
+  rm -rf "${PATCHED_CHANNEL_DIR}"
+  aws s3 sync --only-show-errors "s3://${INPUT_BUCKET}/channels/python/patched/" "${PATCHED_CHANNEL_DIR}/"
+  (cd "${PATCHED_CHANNEL_DIR}" && sha256sum -c SHA256SUMS) > "${RUN_DIR}/patched-channel-check.txt"
+  cp "${PATCHED_CHANNEL_DIR}/SHA256SUMS" "${RUN_DIR}/patched-channel-SHA256SUMS.txt"
+fi
+
 if [[ "${REQUIREMENTS_ONLY_SCAN}" != "true" && "${PYTHON_CPU_ONLY}" == "true" ]]; then
   cp "${RUN_DIR}/environment.yml" "${RUN_DIR}/environment.original.yml"
   "${PYTHON_BIN}" - "${RUN_DIR}/environment.yml" <<'PY'
@@ -635,6 +647,8 @@ upload_if_exists "${RUN_DIR}/environment.yml" "s3://${EVIDENCE_BUCKET}/${EVIDENC
 upload_if_exists "${RUN_DIR}/resolved-environment.yml" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/resolved-environment.yml"
 upload_if_exists "${RUN_DIR}/environment.original.yml" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/environment.original.yml"
 upload_if_exists "${RUN_DIR}/environment.cpu-normalization.log" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/environment.cpu-normalization.log"
+upload_if_exists "${RUN_DIR}/patched-channel-SHA256SUMS.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/patched-channel-SHA256SUMS.txt"
+upload_if_exists "${RUN_DIR}/patched-channel-check.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/patched-channel-check.txt"
 upload_if_exists "${RUN_DIR}/requirements.lock.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/requirements.lock.txt"
 upload_if_exists "${RUN_DIR}/approval-candidate-packages.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/approval-candidate-packages.csv"
 upload_if_exists "${RUN_DIR}/python-packages.cdx.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/env-artifacts/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/python-packages.cdx.json"
@@ -652,6 +666,7 @@ upload_if_exists "${RUN_DIR}/grype-sbom.syft.json" "s3://${EVIDENCE_BUCKET}/${EV
 upload_if_exists "${RUN_DIR}/vulnerability-findings.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/vulnerability-findings.csv"
 upload_if_exists "${RUN_DIR}/remediation-required.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/remediation-required.csv"
 upload_if_exists "${RUN_DIR}/remediation-exceptions.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/remediation-exceptions.csv"
+upload_if_exists "${RUN_DIR}/not-applicable-findings.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/not-applicable-findings.csv"
 upload_if_exists "${RUN_DIR}/remediation-spreadsheet.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/governance/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/remediation-spreadsheet.csv"
 upload_if_exists "${RUN_DIR}/governance-summary.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/traceability/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/governance-summary.json"
 upload_if_exists "${RUN_DIR}/python-pkgs-${TARGET_PLATFORM}-${TS}.tar.gz" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/packages/offline/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/python-pkgs-${TARGET_PLATFORM}-${TS}.tar.gz"

@@ -3,7 +3,8 @@
     "conda package name -> NVD CPE vendor:product.",
     "Grype guesses name:name for conda packages, which is wrong for many of them, and an unmatched package is silently reported clean.",
     "Add an entry whenever a conda package's NVD vendor/product differs from its conda name. Packages not listed keep Syft's own guesses.",
-    "noise_rules: matches dropped as not applicable, kept in the report under ignoredMatches with the reason."
+    "noise_rules: matches dropped as not applicable, kept in the report under ignoredMatches with the reason.",
+    "A noise rule with records applies only to those exact conda builds (conda-meta name-version-build), for builds that carry the fix under an unchanged version number. Record the evidence in the reason."
   ],
   "cpes": {
     "bzip2": "bzip:bzip2",
@@ -101,6 +102,249 @@
         "libgfortran5"
       ],
       "reason": "ARM64 gcc stack-protector code-generation issue matched through a date constraint; does not apply to these x86_64 runtime libraries"
+    },
+    {
+      "vulnerability": "CVE-2026-7598",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-55199",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-55200",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-58050",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-58051",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-66032",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-66033",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-66034",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-66035",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-85091",
+      "packages": [
+        "libzlib",
+        "zlib"
+      ],
+      "records": [
+        "libzlib-1.3.2-hc0fcb76_4",
+        "zlib-1.3.2-hc0fcb76_4"
+      ],
+      "reason": "zlib 1.3.2 build hc0fcb76_4 (conda-forge) applies the upstream fix (released in zlib 1.4) as patches/CVE-2026-85091.patch; see the package's info/recipe"
+    },
+    {
+      "vulnerability": "CVE-2026-137326",
+      "packages": [
+        "icu"
+      ],
+      "records": [
+        "icu-79.1-natgo_1"
+      ],
+      "reason": "icu 79.1 build natgo_1 (patched-packages/icu in this repository) applies the upstream fix, ICU commit 589ae9b8 (ICU-23572)"
+    },
+    {
+      "vulnerability": "CVE-2025-7425",
+      "packages": [
+        "libxslt"
+      ],
+      "records": [
+        "libxslt-1.1.45-h8e12856_1"
+      ],
+      "reason": "The fix is in libxml2 ('tree: Guard against atype corruption', in 2.14.6 and 2.15.0 onward); this libxslt build requires libxml2-16 >=2.15.3"
+    },
+    {
+      "vulnerability": "CVE-2007-3149",
+      "packages": [
+        "krb5"
+      ],
+      "reason": "Flaw in sudo when linked with Kerberos, matched through a CPE with no version limit; krb5 ships no sudo"
+    },
+    {
+      "vulnerability": "CVE-2026-53613",
+      "packages": [
+        "libuuid"
+      ],
+      "records": [
+        "libuuid-2.42.4-hcfc3c73_1"
+      ],
+      "reason": "Flaw in util-linux mount(8); the libuuid package ships only the libuuid library, no mount"
+    },
+    {
+      "vulnerability": "CVE-2026-137992",
+      "packages": [
+        "libexpat",
+        "expat"
+      ],
+      "records": [
+        "libexpat-2.11.0-natgo_2",
+        "expat-2.11.0-natgo_2"
+      ],
+      "reason": "libexpat 2.11.0 build natgo_2 (patched-packages/libexpat in this repository) applies the upstream fix merged in libexpat pull request #1537"
+    },
+    {
+      "vulnerability": "CVE-2026-141595",
+      "packages": [
+        "libexpat",
+        "expat"
+      ],
+      "records": [
+        "libexpat-2.11.0-natgo_2",
+        "expat-2.11.0-natgo_2"
+      ],
+      "reason": "libexpat 2.11.0 build natgo_2 (patched-packages/libexpat in this repository) applies the upstream fix merged in libexpat pull request #1535"
+    },
+    {
+      "vulnerability": "CVE-2026-141596",
+      "packages": [
+        "libexpat",
+        "expat"
+      ],
+      "records": [
+        "libexpat-2.11.0-natgo_2",
+        "expat-2.11.0-natgo_2"
+      ],
+      "reason": "libexpat 2.11.0 build natgo_2 (patched-packages/libexpat in this repository) applies the upstream fix merged in libexpat pull request #1545"
+    },
+    {
+      "vulnerability": "CVE-2026-137951",
+      "packages": [
+        "libexpat",
+        "expat"
+      ],
+      "records": [
+        "libexpat-2.11.0-natgo_2",
+        "expat-2.11.0-natgo_2"
+      ],
+      "reason": "libexpat 2.11.0 build natgo_2 (patched-packages/libexpat in this repository) applies the upstream fix merged in libexpat pull request #1534"
+    },
+    {
+      "vulnerability": "CVE-2026-139881",
+      "packages": [
+        "libexpat",
+        "expat"
+      ],
+      "records": [
+        "libexpat-2.11.0-natgo_2",
+        "expat-2.11.0-natgo_2"
+      ],
+      "reason": "libexpat 2.11.0 build natgo_2 (patched-packages/libexpat in this repository) applies the upstream fix merged in libexpat pull request #1542"
+    },
+    {
+      "vulnerability": "CVE-2025-15661",
+      "packages": [
+        "libssh2"
+      ],
+      "records": [
+        "libssh2-1.11.1-h1814cea_3"
+      ],
+      "reason": "libssh2 1.11.1 build h1814cea_3 (conda-forge) applies the upstream fix for this CVE as a source patch; see the patch list in the package's info/recipe/meta.yaml"
+    },
+    {
+      "vulnerability": "CVE-2026-3184",
+      "packages": [
+        "libuuid"
+      ],
+      "records": [
+        "libuuid-2.42.4-hcfc3c73_1"
+      ],
+      "reason": "Flaw in util-linux login(1); the libuuid package ships only the libuuid library, no login"
+    },
+    {
+      "vulnerability": "CVE-2023-37769",
+      "packages": [
+        "pixman"
+      ],
+      "records": [
+        "pixman-0.46.4-h54a6638_3"
+      ],
+      "reason": "Flaw reported in pixman's stress-test program; the pixman package ships only the library, not the test programs"
+    },
+    {
+      "vulnerability": "CVE-2017-8806",
+      "packages": [
+        "libpq"
+      ],
+      "reason": "Flaw in Debian's postgresql-common scripts (pg_ctlcluster, pg_createcluster, pg_upgradecluster); the conda libpq package ships none of them"
+    },
+    {
+      "vulnerability": "CVE-2026-107784",
+      "packages": [
+        "python"
+      ],
+      "reason": "Windows-only flaw in tarfile's extraction filters (drive-relative paths such as C:foo); these are Linux builds"
     }
   ]
 }
