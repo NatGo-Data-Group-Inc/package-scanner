@@ -3,7 +3,7 @@
 Our own builds of a few conda-forge packages, for fixes that are merged
 upstream but not yet released. Each one is the conda-forge recipe with the
 upstream fix added and nothing else changed. The version number stays the
-same; the build string starts with `natgo_` (currently `natgo_2` for libexpat and JupyterLab, `natgo_1` for the others), so the scanner and anyone reading a
+same; the build string starts with `natgo_` (currently `natgo_3` for JupyterLab, `natgo_2` for libexpat, `natgo_1` for the others), so the scanner and anyone reading a
 `conda list` can tell our build from conda-forge's.
 
 | Package | Version | What it fixes | Upstream source of the fix | Drop it when |

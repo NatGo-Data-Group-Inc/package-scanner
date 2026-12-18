@@ -34,7 +34,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Ephemeral bucket | `package-scanner-dev-scan-ephemeral-807497180525-us-east-1` |
 | Linux worker image | Rocky Linux 8, glibc 2.28, utility Python 3.11 |
 | Task family | `package-scanner-dev-python-linux-amd64` |
-| Task revision (17 Dec 2026) | 45, image tag `rhel8-py313-requested-grype-imagepins-naexact-2540c0b` (revision 44 plus exact-build noise rules, `not-applicable-findings.csv` and the patched conda channel) |
+| Task revision (17 Dec 2026) | 46, image tag `rhel8-py313-requested-grype-imagepins-naexact-55bccc1` (revision 45 plus the expanded `conda-cpe-map.json` from `55bccc1`) |
 | R ECS stack | `cyber-scanner-dev-r-ecs`, lock token `20260407-r-preflight` (differs from Python's) |
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
@@ -56,6 +56,13 @@ the new revision.
 Every other baked-in file was checked unchanged against `16130da`. Verified
 with a materialize test scan (`python-scan-20261110T182111Z-f0d70886`):
 SUCCEEDED, 26 conda packages, nothing missing.
+
+**Revision 46** is revision 45 plus one appended layer carrying
+`scripts/conda-cpe-map.json` from `55bccc1` (more exact-build rules). The
+other three scripts in the image were checked to match `55bccc1`. Registered
+as a copy of revision 45 with only the image changed. Roll back by
+registering a copy of revision 45, or of revision 44 to drop fixed-build
+recognition entirely.
 
 **Revision 45** is revision 44 plus one appended layer carrying
 `run-python-ecs-task.sh`, `scan-conda-grype.py`, `conda-cpe-map.json` and
