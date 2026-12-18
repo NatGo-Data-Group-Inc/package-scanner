@@ -291,6 +291,17 @@ if grep -q "file://${PATCHED_CHANNEL_DIR}" "${RUN_DIR}/environment.yml"; then
   cp "${PATCHED_CHANNEL_DIR}/SHA256SUMS" "${RUN_DIR}/patched-channel-SHA256SUMS.txt"
 fi
 
+# GPU builds opt in by pinning cuda-version in the environment file (for
+# example `- cuda-version==12.9`). The CUDA packages are then kept instead of
+# being stripped below, and the solver is told that version is available,
+# because the scan worker itself has no GPU.
+GPU_CUDA_VERSION="$(sed -nE 's/^[[:space:]]*-[[:space:]]*cuda-version[[:space:]]*==?[[:space:]]*([0-9]+\.[0-9]+).*$/\1/p' "${RUN_DIR}/environment.yml" | head -n 1)"
+if [[ -n "${GPU_CUDA_VERSION}" ]]; then
+  PYTHON_CPU_ONLY="false"
+  export CONDA_OVERRIDE_CUDA="${GPU_CUDA_VERSION}"
+  echo "GPU build: cuda-version ${GPU_CUDA_VERSION} is pinned, so CUDA packages are kept (CONDA_OVERRIDE_CUDA=${GPU_CUDA_VERSION})" | tee "${RUN_DIR}/gpu-build.txt"
+fi
+
 if [[ "${REQUIREMENTS_ONLY_SCAN}" != "true" && "${PYTHON_CPU_ONLY}" == "true" ]]; then
   cp "${RUN_DIR}/environment.yml" "${RUN_DIR}/environment.original.yml"
   "${PYTHON_BIN}" - "${RUN_DIR}/environment.yml" <<'PY'
@@ -650,6 +661,7 @@ upload_if_exists "${RUN_DIR}/environment.original.yml" "s3://${EVIDENCE_BUCKET}/
 upload_if_exists "${RUN_DIR}/environment.cpu-normalization.log" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/environment.cpu-normalization.log"
 upload_if_exists "${RUN_DIR}/patched-channel-SHA256SUMS.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/patched-channel-SHA256SUMS.txt"
 upload_if_exists "${RUN_DIR}/patched-channel-check.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/patched-channel-check.txt"
+upload_if_exists "${RUN_DIR}/gpu-build.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/gpu-build.txt"
 upload_if_exists "${RUN_DIR}/requirements.lock.txt" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/requirements.lock.txt"
 upload_if_exists "${RUN_DIR}/approval-candidate-packages.csv" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/requirements/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/approval-candidate-packages.csv"
 upload_if_exists "${RUN_DIR}/python-packages.cdx.json" "s3://${EVIDENCE_BUCKET}/${EVIDENCE_PREFIX}/env-artifacts/python/${TARGET_PLATFORM}/${EVIDENCE_RUN_SEGMENT}/python-packages.cdx.json"

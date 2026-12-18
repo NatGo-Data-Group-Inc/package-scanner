@@ -122,6 +122,34 @@ class RewriteSbom(unittest.TestCase):
         self.assertEqual(len(report["matches"]), 2, "an older build or one with no conda record stays a finding")
         self.assertIn("patch", report["ignoredMatches"][0]["appliedIgnoreRules"][0]["reason"])
 
+    def test_bundled_component_rule_covers_only_that_version_at_that_path(self):
+        def at(m, path):
+            m["artifact"]["locations"] = [{"path": path}]
+            return m
+        lock = "/lib/python3.14/site-packages/panel/package-lock.json"
+        other = "/share/jupyter/lab/staging/yarn.lock"
+        report = {"matches": [at(match("dompurify", "3.4.17", "GHSA-hrxw-jjj6-2g2j", "High"), lock),
+                              at(match("dompurify", "3.4.16", "GHSA-hrxw-jjj6-2g2j", "High"), lock),
+                              at(match("dompurify", "3.4.17", "GHSA-hrxw-jjj6-2g2j", "High"), other),
+                              match("dompurify", "3.4.17", "GHSA-hrxw-jjj6-2g2j", "High")]}
+        self.assertEqual(self.mod.apply_noise_rules(report, self.rules), 1)
+        self.assertEqual(len(report["matches"]), 3, "another version or another location stays a finding")
+        self.assertIn("SAFE_FOR_TEMPLATES", report["ignoredMatches"][0]["appliedIgnoreRules"][0]["reason"])
+
+    def test_paths_without_versions_are_refused(self):
+        tmp = ROOT / ".tmp-tests"
+        tmp.mkdir(exist_ok=True)
+        for extra in ({"paths": ["/x"]}, {"versions": ["1"]}, {"paths": [], "versions": ["1"]},
+                      {"paths": ["/x"], "versions": []}):
+            path = tmp / f"map-{uuid.uuid4().hex}.json"
+            try:
+                path.write_text(json.dumps({"cpes": {}, "noise_rules": [
+                    {"vulnerability": "CVE-1", "packages": ["x"], "reason": "x", **extra}]}))
+                with self.assertRaises(ValueError, msg=extra):
+                    self.mod.load_map(path)
+            finally:
+                path.unlink()
+
     def test_every_rule_is_complete_and_exact_build_rules_name_records(self):
         for rule in self.rules:
             self.assertTrue(rule["vulnerability"] and rule["packages"] and rule["reason"], rule)

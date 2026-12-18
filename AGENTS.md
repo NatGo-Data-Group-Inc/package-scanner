@@ -34,7 +34,7 @@ It runs in the NatGo dev AWS account, not in the MIP itself.
 | Ephemeral bucket | `package-scanner-dev-scan-ephemeral-807497180525-us-east-1` |
 | Linux worker image | Rocky Linux 8, glibc 2.28, utility Python 3.11 |
 | Task family | `package-scanner-dev-python-linux-amd64` |
-| Task revision (17 Dec 2026) | 46, image tag `rhel8-py313-requested-grype-imagepins-naexact-55bccc1` (revision 45 plus the expanded `conda-cpe-map.json` from `55bccc1`) |
+| Task revision (18 Dec 2026) | 48, image tag `rhel8-py313-requested-grype-imagepins-naexact-gpu-bundled-7215499` (revision 47 plus rules for bundled components and the Panel DOMPurify rules, from `7215499`) |
 | R ECS stack | `cyber-scanner-dev-r-ecs`, lock token `20260407-r-preflight` (differs from Python's) |
 | Python Linux workers | ASG `package-scanner-dev-python-linux-amd64`, m7i.2xlarge; set to min/desired 0 on 22 Nov 2026 (it had idled at 1 since 18 Sep). No ECS capacity provider, so nothing scales it automatically: `start-python-scan.sh` raises it to 1 before a build, a direct Step Functions start does not. Nothing sets it back to 0 afterwards; do that by hand |
 | R Linux task revision (22 Nov 2026) | 38, image tag `20260417T003853Z-lockfix-archive-20261122b` (the 17 Apr image plus two layers: 20 Nov, current `materialize-r-environment.R` and `scan-r-vulnerabilities.py`; 22 Nov, CRAN-archive restore and two more evidence uploads) |
@@ -56,6 +56,22 @@ the new revision.
 Every other baked-in file was checked unchanged against `16130da`. Verified
 with a materialize test scan (`python-scan-20261110T182111Z-f0d70886`):
 SUCCEEDED, 26 conda packages, nothing missing.
+
+**Revision 47** is revision 46 plus one appended layer carrying
+`run-python-ecs-task.sh`, `scan-conda-grype.py` and `conda-cpe-map.json` from
+`3e6aa67`: an environment that pins `cuda-version` is scanned as a GPU build,
+and the gcc CVE-2023-4039 rule applies only to `linux-64`. Revision 46's
+copies of the two scripts matched `55bccc1` first. Registered as a copy of
+revision 46 with only the image changed; roll back by registering a copy of
+revision 46.
+
+**Revision 48** is revision 47 plus one appended layer carrying
+`scan-conda-grype.py` and `conda-cpe-map.json` from `7215499`: noise rules
+can be limited by `versions` and `paths` for components bundled inside
+another package, and Panel 1.11.2's lock-file DOMPurify 3.4.17 matches are
+set aside. The layer's files matched `7215499`. Registered as a copy of
+revision 47 with only the image changed; roll back by registering a copy of
+revision 47.
 
 **Revision 46** is revision 45 plus one appended layer carrying
 `scripts/conda-cpe-map.json` from `55bccc1` (more exact-build rules). The
@@ -411,6 +427,11 @@ move to it and delete the rule and our build. See `patched-packages/README.md`.
 A rule that holds only on some platforms lists them in `subdirs` (conda
 subdirs, e.g. `linux-64`); the worker passes its platform with
 `--conda-subdir`, and when the platform is unknown such a rule does not apply.
+A component bundled inside another package (an npm or Java library listed in
+a lock file) has no conda record, so `records` cannot pin it. Such a rule
+gives `versions` (the bundled component's exact versions) and `paths` (the
+end of the file path Grype reports), always together, so another version or
+the same version elsewhere is still reported.
 
 An environment uses our builds by listing `file:///tmp/natgo-conda-channel`
 first in `channels`; the worker syncs it from
@@ -491,7 +512,11 @@ Verify before relying on any of these; they are as of commit `cd27b79`.
 9. **The CPU-only filter removes GPU packages from conda scans.**
    `run-python-ecs-task.sh` strips `cuda*`/`cudnn*` entries from
    `environment.yml` when `PYTHON_CPU_ONLY=true` (the default), so packages
-   such as `cudatoolkit` are neither solved nor scanned.
+   such as `cudatoolkit` are neither solved nor scanned. **Fixed in code:**
+   an environment that pins `cuda-version` (for example `cuda-version==12.9`)
+   is a GPU build. Its CUDA packages are kept and solved with
+   `CONDA_OVERRIDE_CUDA` set to that version, and `gpu-build.txt` records this
+   in the evidence. Environments without the pin are still CPU-only.
 10. **The R scan skipped "recommended" packages.** `scan-r-vulnerabilities.py`
    skipped both `base` and `recommended`. Recommended packages (`Matrix`,
    `MASS`, `survival`, `nlme`, `mgcv` ...) are ordinary CRAN packages updated
