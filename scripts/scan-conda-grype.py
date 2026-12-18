@@ -41,6 +41,7 @@ import tempfile
 from pathlib import Path
 
 DEFAULT_MAP = Path(__file__).resolve().with_name("conda-cpe-map.json")
+PLATFORM_SUBDIRS = {"linux/amd64": "linux-64", "linux/arm64": "linux-aarch64"}
 SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
 
 
@@ -56,6 +57,8 @@ def load_map(path: Path) -> tuple[dict, list]:
             raise ValueError(f"{path}: every noise rule needs vulnerability, packages and reason: {rule!r}")
         if "records" in rule and not rule["records"]:
             raise ValueError(f"{path}: noise rule for {rule['vulnerability']} has an empty records list")
+        if "subdirs" in rule and not rule["subdirs"]:
+            raise ValueError(f"{path}: noise rule for {rule['vulnerability']} has an empty subdirs list")
     return cpes, rules
 
 
@@ -129,23 +132,27 @@ def conda_records(artifact: dict) -> set:
     return records
 
 
-def rule_applies(rule: dict, vid: str, artifact: dict) -> bool:
+def rule_applies(rule: dict, vid: str, artifact: dict, subdir: str | None = None) -> bool:
     """A rule names a vulnerability and package names. With ``records`` it is
     limited to those exact conda builds (name-version-build), so another build
-    of the same version, which may lack the fix, is still reported."""
+    of the same version, which may lack the fix, is still reported. With
+    ``subdirs`` it is limited to scans of those conda platforms (linux-64 ...);
+    when the scan's platform is unknown such a rule does not apply."""
     if rule.get("vulnerability") != vid or artifact.get("name") not in (rule.get("packages") or []):
+        return False
+    if "subdirs" in rule and subdir not in rule["subdirs"]:
         return False
     records = rule.get("records")
     return records is None or bool(conda_records(artifact) & set(records))
 
 
-def apply_noise_rules(report: dict, rules: list) -> int:
+def apply_noise_rules(report: dict, rules: list, subdir: str | None = None) -> int:
     matches = report.get("matches") or []
     kept, ignored = [], list(report.get("ignoredMatches") or [])
     for match in matches:
         vid = (match.get("vulnerability") or {}).get("id")
         pkg = (match.get("artifact") or {}).get("name")
-        rule = next((r for r in rules if rule_applies(r, vid, match.get("artifact") or {})), None)
+        rule = next((r for r in rules if rule_applies(r, vid, match.get("artifact") or {}, subdir)), None)
         if rule:
             match["appliedIgnoreRules"] = [{"vulnerability": vid, "package": {"name": pkg}, "reason": rule.get("reason", "")}]
             ignored.append(match)
@@ -184,6 +191,8 @@ def main(argv=None) -> int:
     parser.add_argument("--only-pins", help="environment.yml listing the conda packages that ship (name==version); others are dropped")
     parser.add_argument("--path-prefix", help="keep only packages with a file under this path (e.g. /usr/local)")
     parser.add_argument("--platform", default="linux/amd64", help="image platform (default linux/amd64)")
+    parser.add_argument("--conda-subdir", help="conda platform of the scanned packages (linux-64, linux-aarch64 ...); "
+                        "default: derived from --platform for --image and --sbom, unknown for --env-prefix")
     parser.add_argument("--cpe-map", default=str(DEFAULT_MAP))
     parser.add_argument("--syft-bin", default=os.environ.get("SYFT_BIN", "syft"))
     parser.add_argument("--grype-bin", default=os.environ.get("GRYPE_BIN", "grype"))
@@ -223,7 +232,8 @@ def main(argv=None) -> int:
             print(f"scan-conda-grype: {error}", file=sys.stderr)
             return 1
 
-    ignored = apply_noise_rules(report, rules)
+    subdir = args.conda_subdir or (None if args.env_prefix else PLATFORM_SUBDIRS.get(args.platform))
+    ignored = apply_noise_rules(report, rules, subdir)
     out.write_text(json.dumps(report, indent=1), encoding="utf-8")
     counts = severity_counts(report)
     coverage.update({
@@ -231,6 +241,7 @@ def main(argv=None) -> int:
         "cpe_map": str(args.cpe_map),
         "findings_by_severity": counts,
         "matches_ignored_as_noise": ignored,
+        "conda_subdir": subdir,
         "grype_db": (report.get("descriptor") or {}).get("db"),
     })
     Path(args.coverage_out or f"{out}.coverage.json").write_text(json.dumps(coverage, indent=1), encoding="utf-8")
