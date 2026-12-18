@@ -59,6 +59,11 @@ def load_map(path: Path) -> tuple[dict, list]:
             raise ValueError(f"{path}: noise rule for {rule['vulnerability']} has an empty records list")
         if "subdirs" in rule and not rule["subdirs"]:
             raise ValueError(f"{path}: noise rule for {rule['vulnerability']} has an empty subdirs list")
+        for key in ("paths", "versions"):
+            if key in rule and not rule[key]:
+                raise ValueError(f"{path}: noise rule for {rule['vulnerability']} has an empty {key} list")
+        if ("paths" in rule) != ("versions" in rule):
+            raise ValueError(f"{path}: noise rule for {rule['vulnerability']} must give paths and versions together")
     return cpes, rules
 
 
@@ -137,11 +142,19 @@ def rule_applies(rule: dict, vid: str, artifact: dict, subdir: str | None = None
     limited to those exact conda builds (name-version-build), so another build
     of the same version, which may lack the fix, is still reported. With
     ``subdirs`` it is limited to scans of those conda platforms (linux-64 ...);
-    when the scan's platform is unknown such a rule does not apply."""
+    when the scan's platform is unknown such a rule does not apply. With
+    ``paths`` and ``versions`` (for a component bundled inside another package,
+    which has no conda record) it is limited to those exact versions found at a
+    location ending in one of those paths."""
     if rule.get("vulnerability") != vid or artifact.get("name") not in (rule.get("packages") or []):
         return False
     if "subdirs" in rule and subdir not in rule["subdirs"]:
         return False
+    if "paths" in rule:
+        if artifact.get("version") not in rule["versions"]:
+            return False
+        if not any(p.endswith(tuple(rule["paths"])) for p in artifact_paths(artifact)):
+            return False
     records = rule.get("records")
     return records is None or bool(conda_records(artifact) & set(records))
 

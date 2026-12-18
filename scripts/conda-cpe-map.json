@@ -348,6 +348,32 @@
         "python"
       ],
       "reason": "Windows-only flaw in tarfile's extraction filters (drive-relative paths such as C:foo); these are Linux builds"
+    },
+    {
+      "vulnerability": "GHSA-hrxw-jjj6-2g2j",
+      "packages": [
+        "dompurify"
+      ],
+      "versions": [
+        "3.4.17"
+      ],
+      "paths": [
+        "/site-packages/panel/package-lock.json"
+      ],
+      "reason": "Panel 1.11.2 lists DOMPurify 3.4.17 in panel/package-lock.json only as a build-time dependency of BokehJS; Panel ships no DOMPurify code of its own. The BokehJS copy Panel runs calls DOMPurify.sanitize() on a string with the default configuration, and this advisory needs the SAFE_FOR_TEMPLATES option, which Bokeh never sets."
+    },
+    {
+      "vulnerability": "GHSA-qm7q-q8h9-jg8q",
+      "packages": [
+        "dompurify"
+      ],
+      "versions": [
+        "3.4.17"
+      ],
+      "paths": [
+        "/site-packages/panel/package-lock.json"
+      ],
+      "reason": "Panel 1.11.2 lists DOMPurify 3.4.17 in panel/package-lock.json only as a build-time dependency of BokehJS; Panel ships no DOMPurify code of its own. The BokehJS copy Panel runs calls DOMPurify.sanitize() on a string with the default configuration, and this advisory needs the SAFE_FOR_TEMPLATES option, which Bokeh never sets."
     }
   ]
 }

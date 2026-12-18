@@ -419,6 +419,11 @@ move to it and delete the rule and our build. See `patched-packages/README.md`.
 A rule that holds only on some platforms lists them in `subdirs` (conda
 subdirs, e.g. `linux-64`); the worker passes its platform with
 `--conda-subdir`, and when the platform is unknown such a rule does not apply.
+A component bundled inside another package (an npm or Java library listed in
+a lock file) has no conda record, so `records` cannot pin it. Such a rule
+gives `versions` (the bundled component's exact versions) and `paths` (the
+end of the file path Grype reports), always together, so another version or
+the same version elsewhere is still reported.
 
 An environment uses our builds by listing `file:///tmp/natgo-conda-channel`
 first in `channels`; the worker syncs it from
