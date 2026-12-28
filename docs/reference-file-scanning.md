@@ -178,6 +178,24 @@ A source whose checksums live in another folder names them in `checksums`, and
 the file name may hold a `*`. RefSeq does this: its catalog is
 `.../refseq/release/release-catalog/release*.files.installed`.
 
+Two source types cover data that isn't in a plain directory index:
+
+- `"type": "s3-listing"` reads a public S3 bucket folder from the bucket's own
+  listing, for example BUSCO's official copy at
+  `https://busco-data.s3.amazonaws.com/lineages/`. Sizes and dates come from S3,
+  so unchanged files are skipped without downloading. BUSCO's
+  `file_versions.tsv` (named in `checksums`) is read as a checksum list: each
+  dataset and date maps to its dated archive, matched by file name.
+- `"type": "ncbi-assemblies"` takes genomes from an NCBI `assembly_summary_*.txt`
+  report: every row whose `assembly_level` is listed and whose version is
+  `latest`, the files named by `files` (suffixes such as `_genomic.fna.gz`) and
+  that folder's `md5checksums.txt`, so each genome is checked against the
+  checksum NCBI publishes for it. Folders must be on the report's own host under
+  `/genomes/all/`. `"skip_identical_refseq": true` leaves out assemblies NCBI marks
+  as identical to a RefSeq one; `"limit": N` takes only the first N, for a trial.
+  A genome's folder name carries its version, so a genome already loaded is not
+  downloaded again.
+
 A source with `"unpack": true` is published as the files inside its archives
 instead of the archives. A list such as `"unpack": ["gtdbtk_*.tar.gz"]` does
 this only for the archives it names. `"leave_out": ["*.py", "*.sh"]` then drops files nobody

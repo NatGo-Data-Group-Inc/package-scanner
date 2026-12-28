@@ -15,6 +15,18 @@ Source types:
   listing   an HTTP(S) directory index (Apache/nginx style). Entries are filtered
             by "include"/"exclude" globs on the file name; "recursive": true
             descends into sub-directories ("max_depth", default 10).
+  s3-listing  a public S3 bucket folder over HTTPS, e.g.
+            "https://busco-data.s3.amazonaws.com/lineages/" (the bucket's own
+            ListObjectsV2 listing, so sizes and dates are exact). Same
+            "include"/"exclude"/"recursive" rules as a listing.
+  ncbi-assemblies  NCBI's assembly_summary_*.txt report. Every row whose
+            "assembly_level" is listed (and whose version is "latest") gives
+            one folder holding the files named by "files" (suffixes such as
+            "_genomic.fna.gz") and that folder's md5checksums.txt, so every
+            genome is checked against the checksum NCBI publishes for it.
+            "skip_identical_refseq": true leaves out assemblies NCBI marks as
+            identical to a RefSeq assembly. "limit": N takes only the first N
+            assemblies, for a trial run.
 
 Change detection, per file, against the state saved by the last load:
   listing   the index's date and size column, when present, decide without
@@ -29,6 +41,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import html
 import json
 import re
 import shutil
@@ -57,6 +70,9 @@ SLOW_RECONNECTS = 20
 ALLOWED_SCHEMES = {"https", "http"}
 
 
+SOURCE_TYPES = {"file", "listing", "s3-listing", "ncbi-assemblies"}
+
+
 class FetchError(Exception):
     pass
 
@@ -76,6 +92,10 @@ class Source:
     unpack: list[str] = field(default_factory=list)         # archives to publish as the files inside them; true means all
     leave_out: list[str] = field(default_factory=list)      # with unpack: files not to publish, e.g. "*.py"
     checksums: list[str] = field(default_factory=list)      # checksum files kept apart from the data; the name may hold a *
+    assembly_level: list[str] = field(default_factory=list)  # ncbi-assemblies: levels to take, e.g. "Complete Genome"
+    files: list[str] = field(default_factory=list)           # ncbi-assemblies: file suffixes to take per assembly
+    skip_identical_refseq: bool = False                      # ncbi-assemblies: leave out assemblies identical to a RefSeq one
+    limit: int = 0                                           # ncbi-assemblies: only the first N assemblies (trial runs); 0 = all
 
     @property
     def transport(self) -> str:
@@ -130,16 +150,24 @@ def load_sources(path_or_text: str | Path) -> list[Source]:
         if sid in seen:
             problems.append(f"{sid}: duplicate id")
         seen.add(sid)
-        if kind not in {"file", "listing"}:
-            problems.append(f"{sid}: type must be 'file' or 'listing'")
+        if kind not in SOURCE_TYPES:
+            problems.append(f"{sid}: type must be one of {', '.join(sorted(SOURCE_TYPES))}")
         if not urls:
             problems.append(f"{sid}: no url")
         for url in urls:
             parsed = urllib.parse.urlparse(url)
             if parsed.scheme not in ALLOWED_SCHEMES or not parsed.netloc:
                 problems.append(f"{sid}: {url!r} is not an http(s) URL")
-        if kind == "listing" and len(urls) != 1:
-            problems.append(f"{sid}: a listing source takes exactly one url")
+        if kind in {"listing", "s3-listing", "ncbi-assemblies"} and len(urls) != 1:
+            problems.append(f"{sid}: a {kind} source takes exactly one url")
+        if kind == "s3-listing" and urls and not _s3_bucket_url(urls[0]):
+            problems.append(f"{sid}: {urls[0]!r} is not an https://<bucket>.s3.amazonaws.com/<folder>/ URL")
+        if kind == "ncbi-assemblies":
+            suffixes = raw.get("files") or []
+            if not raw.get("assembly_level"):
+                problems.append(f"{sid}: assembly_level is required")
+            if not suffixes or not all(isinstance(s, str) and re.fullmatch(r"_[A-Za-z0-9_.]+", s) for s in suffixes):
+                problems.append(f"{sid}: files must be suffixes such as '_genomic.fna.gz'")
         dest = raw.get("dest") or sid
         if safe_rel(dest) is None:
             problems.append(f"{sid}: dest {dest!r} must be a relative path without '..'")
@@ -149,7 +177,11 @@ def load_sources(path_or_text: str | Path) -> list[Source]:
                           policy=dict(raw.get("policy") or {}), notes=str(raw.get("notes", "")),
                           unpack=["*"] if raw.get("unpack") is True else [str(g) for g in raw.get("unpack") or []],
                           leave_out=[str(g) for g in raw.get("leave_out") or []],
-                          checksums=[str(u) for u in raw.get("checksums") or []]))
+                          checksums=[str(u) for u in raw.get("checksums") or []],
+                          assembly_level=[str(x) for x in raw.get("assembly_level") or []],
+                          files=[str(x) for x in raw.get("files") or []],
+                          skip_identical_refseq=bool(raw.get("skip_identical_refseq", False)),
+                          limit=int(raw.get("limit", 0) or 0)))
         if not isinstance(raw.get("unpack", False), (bool, list)):
             problems.append(f"{sid}: unpack must be true or a list of archive names")
         for url in raw.get("checksums") or []:
@@ -349,6 +381,12 @@ def parse_index(html: str, base_url: str) -> list[tuple[str, bool, str, str]]:
 
 
 def list_remote(source: Source) -> Iterator[Remote]:
+    if source.type == "s3-listing":
+        yield from _list_s3(source)
+        return
+    if source.type == "ncbi-assemblies":
+        yield from _list_assemblies(source)
+        return
     if source.type == "file":
         for url in source.urls:
             name = PurePosixPath(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name or "index.html"
@@ -370,6 +408,108 @@ def list_remote(source: Source) -> Iterator[Remote]:
 
     base = source.urls[0] if source.urls[0].endswith("/") else source.urls[0] + "/"
     yield from walk(base, "", 0)
+
+
+_S3_HOST = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$")
+
+
+def _s3_bucket_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme == "https" and bool(_S3_HOST.match(parsed.hostname or "")) and not parsed.query
+
+
+def _list_s3(source: Source) -> Iterator[Remote]:
+    """A public bucket folder, from the bucket's ListObjectsV2 listing (paged, 1,000 keys a page)."""
+    parsed = urllib.parse.urlparse(source.urls[0])
+    base = f"https://{parsed.netloc}/"
+    prefix = urllib.parse.unquote(parsed.path.lstrip("/"))
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+    token = None
+    while True:
+        query = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
+        if not source.recursive:
+            query["delimiter"] = "/"
+        if token:
+            query["continuation-token"] = token
+        url = base + "?" + urllib.parse.urlencode(query)
+
+        def get_page():
+            with _request(url) as resp:
+                return resp.read(INDEX_MAX_BYTES).decode("utf-8", "replace")
+        page = _retry(get_page)
+        if "<ListBucketResult" not in page:
+            raise FetchError(f"{url} did not return an S3 bucket listing")
+        for block in re.findall(r"<Contents>(.*?)</Contents>", page, re.S):
+            key = html.unescape(_xml_field(block, "Key"))
+            rel = key[len(prefix):]
+            if not key.startswith(prefix) or not rel or rel.endswith("/"):
+                continue
+            if not source.recursive and "/" in rel:
+                continue
+            if wanted(PurePosixPath(rel).name, source):
+                yield Remote(source.id, rel, base + urllib.parse.quote(key), _xml_field(block, "LastModified"),
+                             _xml_field(block, "Size"))
+        if _xml_field(page, "IsTruncated") != "true":
+            return
+        token = html.unescape(_xml_field(page, "NextContinuationToken"))
+        if not token:
+            raise FetchError(f"{url}: truncated listing without a continuation token")
+
+
+def _xml_field(text: str, name: str) -> str:
+    m = re.search(rf"<{name}>(.*?)</{name}>", text, re.S)
+    return m.group(1).strip() if m else ""
+
+
+ASSEMBLY_BYTES_PER_BASE = 0.3   # gzip FASTA is about 0.3 bytes per base; only used to size batches ahead
+
+
+def _list_assemblies(source: Source) -> Iterator[Remote]:
+    """Assemblies from an NCBI assembly_summary report, each as its files plus its md5checksums.txt.
+
+    Every folder comes from the report's ftp_path column and must be on the report's own host,
+    under /genomes/all/, so the report can't send the load anywhere else."""
+    report = source.urls[0]
+    host = urllib.parse.urlparse(report).hostname
+    levels = set(source.assembly_level)
+    taken = 0
+    with tempfile.TemporaryDirectory(prefix="assembly-report-") as tmp:
+        local = Path(tmp) / "report.txt"
+        download(report, local)
+        columns: list[str] = []
+        with open(local, encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                line = line.rstrip("\n")
+                if line.startswith("#"):
+                    header = line.lstrip("#").strip().split("\t")
+                    if "ftp_path" in header:
+                        columns = header
+                    continue
+                if not columns:
+                    raise FetchError(f"{report}: no header with an ftp_path column")
+                row = dict(zip(columns, line.split("\t")))
+                if row.get("assembly_level") not in levels or row.get("version_status", "latest") != "latest":
+                    continue
+                if source.skip_identical_refseq and row.get("paired_asm_comp") == "identical":
+                    continue
+                folder = row.get("ftp_path", "")
+                parsed = urllib.parse.urlparse(folder)
+                if parsed.scheme != "https" or parsed.hostname != host or not parsed.path.startswith("/genomes/all/"):
+                    continue                                  # "na": no files published yet
+                name = PurePosixPath(parsed.path).name
+                if not re.fullmatch(r"GC[AF]_\d{9}\.\d+_[^/]+", name):
+                    continue
+                if source.limit and taken >= source.limit:
+                    return
+                taken += 1
+                date = row.get("seq_rel_date", "")
+                size = row.get("genome_size", "")
+                estimate = str(int(int(size) * ASSEMBLY_BYTES_PER_BASE)) if size.isdigit() else ""
+                for suffix in source.files:
+                    yield Remote(source.id, f"{name}/{name}{suffix}", f"{folder}/{urllib.parse.quote(name + suffix)}",
+                                 date, estimate if suffix.endswith("_genomic.fna.gz") else "1M")
+                yield Remote(source.id, f"{name}/md5checksums.txt", f"{folder}/md5checksums.txt", date, "1K")
 
 
 # ------------------------------------------------------------------ change detection

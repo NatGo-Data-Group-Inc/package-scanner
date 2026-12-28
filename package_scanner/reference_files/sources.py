@@ -13,6 +13,10 @@ Recognised layouts:
   release###.files.installed                NCBI RefSeq's catalog: "md5<TAB>name" for every
                                             file in the release; it lives in release-catalog/,
                                             not beside the data, so entries match by file name
+  file_versions.tsv                         BUSCO's list: "dataset<TAB>date<TAB>md5<TAB>domain<TAB>folder"
+                                            for each dated archive (acari_odb12 + 2026-06-12 ->
+                                            acari_odb12.2026-06-12.tar.gz; x.txt -> x.<date>.txt.tar.gz);
+                                            it sits at the top of the bucket, so entries match by file name
 """
 from __future__ import annotations
 
@@ -40,10 +44,19 @@ class Expected:
 
 
 CATALOG = re.compile(r"^release\d+\.files\.installed$", re.I)
+BUSCO_VERSIONS = "file_versions.tsv"
+BUSCO_ROW = re.compile(r"^([A-Za-z0-9_.-]+)\t(\d{4}-\d{2}-\d{2})\t([0-9a-fA-F]{32})\t[^\t]*\t([A-Za-z0-9_-]+)$")
 
 
 def is_catalog(path: PurePosixPath) -> bool:
-    return bool(CATALOG.match(path.name))
+    """A checksum list kept apart from the data it names, so its entries match by file name."""
+    return bool(CATALOG.match(path.name)) or path.name == BUSCO_VERSIONS
+
+
+def busco_archive_name(dataset: str, date: str) -> str:
+    if dataset.endswith(".txt"):
+        return f"{dataset[:-4]}.{date}.txt.tar.gz"
+    return f"{dataset}.{date}.tar.gz"
 
 
 def checksum_algorithm(path: PurePosixPath) -> str | None:
@@ -67,6 +80,15 @@ def parse_checksum_file(real: Path, rel: PurePosixPath) -> dict[str, Expected]:
     if algorithm is None or real.stat().st_size > CHECKSUM_FILE_MAX_BYTES:
         return {}
     folder = rel.parent
+    if rel.name == BUSCO_VERSIONS:
+        busco: dict[str, Expected] = {}
+        for raw in real.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = BUSCO_ROW.match(raw.strip("\r"))
+            if m:
+                dataset, date, digest, where = m.groups()
+                target = _normalise((folder / where / busco_archive_name(dataset, date)).as_posix())
+                busco[target] = Expected("md5", digest.lower(), rel.as_posix())
+        return busco
     sidecar_target = rel.with_suffix("") if rel.suffix.lower() in SIDECAR_ALGOS else None
     entries: dict[str, Expected] = {}
     text = real.read_text(encoding="utf-8", errors="replace")

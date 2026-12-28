@@ -13,7 +13,7 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -432,3 +432,150 @@ class CommandLine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeResponse:
+    def __init__(self, body: str):
+        self.body = body.encode()
+
+    def read(self, limit=-1):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+S3_PAGE = """<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>{truncated}</IsTruncated>{token}
+{contents}</ListBucketResult>"""
+
+
+def _s3_contents(*items):
+    return "".join(f"<Contents><Key>{k}</Key><LastModified>2026-05-13T10:00:00.000Z</LastModified>"
+                   f"<Size>{s}</Size></Contents>" for k, s in items)
+
+
+class S3ListingTest(unittest.TestCase):
+    """A public bucket folder is listed from S3's own paged listing."""
+
+    def source(self, **extra):
+        raw = {"id": "busco-lineages", "type": "s3-listing", "url": "https://busco-data.s3.amazonaws.com/lineages/",
+               "dest": "busco/lineages", **extra}
+        return fetch.load_sources(json.dumps({"sources": [raw]}))[0]
+
+    def test_pages_are_followed_and_folders_skipped(self):
+        pages = [S3_PAGE.format(truncated="true", token="<NextContinuationToken>t&amp;1</NextContinuationToken>",
+                                contents=_s3_contents(("lineages/", 0), ("lineages/a_odb12.2026-05-13.tar.gz", 100))),
+                 S3_PAGE.format(truncated="false", token="",
+                                contents=_s3_contents(("lineages/b odb12.2026-05-13.tar.gz", 200),
+                                                      ("lineages/notes.txt", 5)))]
+        urls = []
+
+        def fake(url, *args, **kwargs):
+            urls.append(url)
+            return _FakeResponse(pages.pop(0))
+        with mock.patch.object(fetch, "_request", fake):
+            remotes = list(fetch.list_remote(self.source(include=["*.tar.gz"])))
+        self.assertEqual([r.rel for r in remotes], ["a_odb12.2026-05-13.tar.gz", "b odb12.2026-05-13.tar.gz"])
+        self.assertEqual(remotes[1].url, "https://busco-data.s3.amazonaws.com/lineages/b%20odb12.2026-05-13.tar.gz")
+        self.assertEqual((remotes[0].index_date, remotes[0].index_size), ("2026-05-13T10:00:00.000Z", "100"))
+        self.assertIn("delimiter=%2F", urls[0])
+        self.assertIn("continuation-token=t%261", urls[1])
+
+    def test_only_s3_bucket_urls_are_accepted(self):
+        for url in ("https://example.com/lineages/", "http://busco-data.s3.amazonaws.com/lineages/",
+                    "https://busco-data.s3.amazonaws.com/?list-type=2"):
+            with self.assertRaises(ValueError):
+                fetch.load_sources(json.dumps({"sources": [{"id": "x", "type": "s3-listing", "url": url}]}))
+
+    def test_a_page_that_is_not_a_listing_is_an_error(self):
+        with mock.patch.object(fetch, "_request", lambda *a, **k: _FakeResponse("<html>maintenance</html>")):
+            with self.assertRaises(fetch.FetchError):
+                list(fetch.list_remote(self.source()))
+
+
+ASSEMBLY_REPORT = """#   See ftp://ftp.ncbi.nlm.nih.gov/genomes/README_assembly_summary.txt for a description of the columns
+#assembly_accession\tversion_status\tassembly_level\tseq_rel_date\tftp_path\tgbrs_paired_asm\tpaired_asm_comp\tgenome_size
+GCA_000005845.2\tlatest\tComplete Genome\t2013/09/26\thttps://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/005/845/GCA_000005845.2_ASM584v2\tGCF_000005845.2\tidentical\t4641652
+GCA_000001111.1\tlatest\tComplete Genome\t2020/01/02\thttps://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/111/GCA_000001111.1_X1\tna\tna\t1000
+GCA_000002222.1\tlatest\tContig\t2020/01/02\thttps://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/002/222/GCA_000002222.1_X2\tna\tna\t1000
+GCA_000003333.1\treplaced\tComplete Genome\t2020/01/02\thttps://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/003/333/GCA_000003333.1_X3\tna\tna\t1000
+GCA_000004444.1\tlatest\tComplete Genome\t2020/01/02\tna\tna\tna\t1000
+GCA_000006666.1\tlatest\tComplete Genome\t2020/01/02\thttps://elsewhere.example/genomes/all/GCA_000006666.1_X6\tna\tna\t1000
+"""
+
+
+class AssemblyReportTest(unittest.TestCase):
+    """Genomes chosen from NCBI's assembly report, each with the checksum list NCBI publishes for its folder."""
+
+    def remotes(self, **extra):
+        raw = {"id": "genbank", "type": "ncbi-assemblies", "dest": "genbank",
+               "url": "https://ftp.ncbi.nlm.nih.gov/genomes/ASSEMBLY_REPORTS/assembly_summary_genbank.txt",
+               "assembly_level": ["Complete Genome"], "files": ["_genomic.fna.gz"], **extra}
+        source = fetch.load_sources(json.dumps({"sources": [raw]}))[0]
+
+        def fake_download(url, dest):
+            Path(dest).write_text(ASSEMBLY_REPORT)
+            return 0, "", url, {}, ""
+        with mock.patch.object(fetch, "download", fake_download):
+            return list(fetch.list_remote(source))
+
+    def test_takes_latest_complete_genomes_on_ncbi_only(self):
+        rels = [r.rel for r in self.remotes()]
+        self.assertEqual(rels, ["GCA_000005845.2_ASM584v2/GCA_000005845.2_ASM584v2_genomic.fna.gz",
+                                "GCA_000005845.2_ASM584v2/md5checksums.txt",
+                                "GCA_000001111.1_X1/GCA_000001111.1_X1_genomic.fna.gz",
+                                "GCA_000001111.1_X1/md5checksums.txt"])
+        first = self.remotes()[0]
+        self.assertEqual(first.url, "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/005/845/"
+                                    "GCA_000005845.2_ASM584v2/GCA_000005845.2_ASM584v2_genomic.fna.gz")
+        self.assertEqual((first.index_date, first.index_size), ("2013/09/26", str(int(4641652 * 0.3))))
+
+    def test_can_leave_out_assemblies_identical_to_refseq(self):
+        rels = [r.rel for r in self.remotes(skip_identical_refseq=True)]
+        self.assertEqual(rels, ["GCA_000001111.1_X1/GCA_000001111.1_X1_genomic.fna.gz", "GCA_000001111.1_X1/md5checksums.txt"])
+
+    def test_limit_takes_the_first_assemblies_only(self):
+        self.assertEqual(len(self.remotes(limit=1)), 2)
+
+    def test_needs_levels_and_file_suffixes(self):
+        for bad in ({"assembly_level": []}, {"files": []}, {"files": ["../x"]}):
+            raw = {"id": "g", "type": "ncbi-assemblies", "url": "https://ftp.ncbi.nlm.nih.gov/x.txt",
+                   "assembly_level": ["Complete Genome"], "files": ["_genomic.fna.gz"], **bad}
+            with self.assertRaises(ValueError):
+                fetch.load_sources(json.dumps({"sources": [raw]}))
+
+    def test_ncbi_folder_checksums_verify_the_genome(self):
+        from package_scanner.reference_files import sources
+        tmp = Path(tempfile.mkdtemp(prefix="asm-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        folder = tmp / "genbank" / "GCA_1.1_X"
+        folder.mkdir(parents=True)
+        (folder / "md5checksums.txt").write_text("0123456789abcdef0123456789abcdef  ./GCA_1.1_X_genomic.fna.gz\n"
+                                                 "fedcba9876543210fedcba9876543210  ./GCA_1.1_X_protein.faa.gz\n")
+        expected = sources.collect_expected([(folder / "md5checksums.txt", "genbank/GCA_1.1_X/md5checksums.txt")])
+        self.assertEqual(sources.lookup(expected, "genbank/GCA_1.1_X/GCA_1.1_X_genomic.fna.gz").digest,
+                         "0123456789abcdef0123456789abcdef")
+
+
+class BuscoVersionsTest(unittest.TestCase):
+    """BUSCO's file_versions.tsv names each dated archive by dataset and date; entries match by file name."""
+
+    def test_maps_datasets_to_archive_names(self):
+        from package_scanner.reference_files import sources
+        tmp = Path(tempfile.mkdtemp(prefix="busco-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tsv = tmp / "file_versions.tsv"
+        tsv.write_text("acari_odb12\t2026-06-12\t16e725be3df15753e6a4cf719df8899a\tEukaryota\tlineages\n"
+                       "list_of_reference_markers.archaea_odb10.txt\t2019-12-16\t0143477e3666a5bcdec26a826eb01ab4\tProkaryota\tplacement_files\n"
+                       "not a checksum row\n")
+        self.assertEqual(sources.checksum_algorithm(PurePosixPath("busco/file_versions.tsv")), "md5")
+        expected = sources.collect_expected([(tsv, "busco/file_versions.tsv")])
+        self.assertEqual(sources.lookup(expected, "busco/lineages/acari_odb12.2026-06-12.tar.gz").digest,
+                         "16e725be3df15753e6a4cf719df8899a")
+        self.assertEqual(sources.lookup(expected, "busco_placement/list_of_reference_markers.archaea_odb10.2019-12-16.txt.tar.gz").digest,
+                         "0143477e3666a5bcdec26a826eb01ab4")
+        self.assertIsNone(sources.lookup(expected, "busco/lineages/acari_odb12.2026-01-01.tar.gz"))
